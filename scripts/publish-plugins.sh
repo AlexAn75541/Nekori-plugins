@@ -53,9 +53,9 @@ if [[ "$1" == "--all-branches" ]]; then
     echo "Copying .js/plugins -> .js/src/plugins"
     mkdir -p .js/src
     cp -r .js/plugins .js/src/plugins
-    git add -f public/static .dist .js/src/plugins total.svg
-    git commit -m "chore: Publish Plugins From All Branches"
-    git push -f origin $dist
+    git add -f public/static .dist .js/src/plugins total.svg || exit 1
+    git commit -m "chore: Publish Plugins From All Branches" || exit 1
+    git push -f origin "$dist" || exit 1
     git checkout -f $branch
     echo "✅ Published all branches to $dist"
     echo "::endgroup::"
@@ -88,9 +88,9 @@ fi
 echo "Copying .js/plugins -> .js/src/plugins"
 mkdir -p .js/src
 cp -r .js/plugins .js/src/plugins
-git add -f public/static .dist .js/src/plugins total.svg
-git commit -m "chore: Publish Plugins"
-git push -f origin $dist 2>&1
+git add -f public/static .dist .js/src/plugins total.svg || exit 1
+git commit -m "chore: Publish Plugins" || exit 1
+git push -f origin "$dist" 2>&1 || exit 1
 git checkout -f $current 2>&1
 echo "✅ Published to $dist"
 

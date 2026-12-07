@@ -26,11 +26,13 @@ jobs:
   publish:
     name: Publish Plugins
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
         with:
-          token: ${{ secrets.REPO_SCOPED_TOKEN }}
+          token: ${{ secrets.REPO_SCOPED_TOKEN || github.token }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -38,7 +40,7 @@ jobs:
           node-version: '24'
 
       - name: Install Dependencies
-        run: npm install --omit=dev --ignore-scripts
+        run: npm ci --omit=dev --ignore-scripts
 
       - name: Configure Git
         run: |
@@ -47,7 +49,7 @@ jobs:
 
       - name: Publish Plugins (Main Repository)
         if: github.repository == 'Yuneko-dev/Nekori-plugins'
-        run: npm run publish:plugins 2>> $GITHUB_STEP_SUMMARY
+        run: npm run publish:plugins 2>> "$GITHUB_STEP_SUMMARY"
         shell: bash
 
       - name: Publish Plugins (Fork - All Branches)
