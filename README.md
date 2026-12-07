@@ -12,15 +12,27 @@ Although novels remain the primary focus, plugins can also provide images, video
 
 
 <p>
-<img alt="Total number of available plugins" src="https://raw.githubusercontent.com/Yuneko-dev/Nekori-plugins/nekori/v1.0.0/total.svg">
-<img alt="Open plugin requests" src="https://img.shields.io/github/issues/Yuneko-dev/Nekori-plugins/Plugin%20Request?color=success&label=plugin%20requests">
-<img alt="Open bug reports" src="https://img.shields.io/github/issues/Yuneko-dev/Nekori-plugins/Bug?color=red&label=bugs">
+<img alt="Total number of available plugins" src="https://raw.githubusercontent.com/AlexAn75541/Nekori-plugins/nekori/v1.0.0/total.svg">
+<img alt="Open plugin requests" src="https://img.shields.io/github/issues/AlexAn75541/Nekori-plugins/Plugin%20Request?color=success&label=plugin%20requests">
+<img alt="Open bug reports" src="https://img.shields.io/github/issues/AlexAn75541/Nekori-plugins/Bug?color=red&label=bugs">
 </p>
 
 ### Install URL
 ```sh
-https://raw.githubusercontent.com/Yuneko-dev/Nekori-plugins/nekori/v1.0.0/.dist/plugins.min.json
+https://raw.githubusercontent.com/AlexAn75541/Nekori-plugins/nekori/v1.0.0/.dist/plugins.min.json
 ```
+
+### Custom Sources Added in This Fork
+
+- **Kaori Translation** (`https://kaoritranslation.blogspot.com/`, `plugins/multi/KaoriTranslation`)
+  - Supports `popularNovels` (with `All` / `English` / `Indonesian` language filter), `searchNovels`, `parseNovel` (metadata, cover, synopsis, deduplicated ordered chapters), and `parseChapter`.
+- **WN Translations For Fun** (`https://wntranslationsforfun.blogspot.com/`, `plugins/english/WNTranslationsForFun`)
+  - Supports `popularNovels`, `searchNovels`, `parseNovel` (cover, synopsis, deduplicated ordered chapters), and `parseChapter`.
+
+**Notices & Caveats:**
+- Both sites are hosted on Blogger and index novels via static `/p/` Table of Contents pages (`/feeds/pages/default?alt=json`). Blogger's `q=` parameter on the pages feed ignores substring queries, so `searchNovels` filters the pages feed locally.
+- External links in TOCs (e.g., Google Drive, NovelUpdates, Discord, Patreon, or legacy WordPress links) are filtered out; only on-site chapter posts (`/YYYY/MM/...`) are included.
+- Blogger may occasionally rate-limit or time out rapid consecutive requests.
 
 ### Additional APIs
 
