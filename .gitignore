@@ -28,3 +28,5 @@ electron/dist-electron
 
 # Automated plugin check reports
 plugin-check-report.json
+
+.pi/
