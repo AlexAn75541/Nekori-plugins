@@ -94,8 +94,6 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
 {
   const { plugin, requests } = await loadPlugin({
     settings: {
-      imageQuality: 'balanced',
-      webpImages: true,
       cacheTtlMinutes: '15',
     },
     responses: {
@@ -136,7 +134,8 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
     all.map(n => n.name),
     ['[ENG] English Tale', 'Indo Tale'],
   );
-  assert.equal(all[0].cover, `${cdn}/img/b/eng/s0-rw/eng.png`);
+  assert.ok(plugin.imageRequestInit?.headers?.Accept?.includes('image/webp'));
+  assert.equal(all[0].cover, `${cdn}/img/b/eng/s0-rw-lo-l95-e365/eng.png`);
 
   const eng = await plugin.popularNovels(1, {
     showLatestNovels: false,
@@ -176,7 +175,7 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
 
   const { plugin, requests } = await loadPlugin({
     settings: {
-      webpImages: true,
+      imageFormat: 'webp-lossless',
       chapterDiscovery: 'dynamic',
       fetchReleaseDates: true,
     },
@@ -210,7 +209,7 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
   const novel = await plugin.parseNovel('p/indo-tale.html');
   assert.equal(
     novel.cover,
-    'https://1.bp.blogspot.com/-abc/def/s0-rw/cover.jpg',
+    'https://1.bp.blogspot.com/-abc/def/s0-rw-e365/cover.jpg',
   );
   assert.equal(novel.author, 'Author Name');
   assert.equal(novel.artist, 'Artist Name');
@@ -227,7 +226,6 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
 {
   const { plugin } = await loadPlugin({
     settings: {
-      webpImages: true,
       cleanChapterStyles: true,
       loadChapterImages: true,
     },
@@ -249,7 +247,7 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
   assert.ok(!res.html.includes('font-family'));
   assert.ok(
     res.html.includes(
-      'src="https://blogger.googleusercontent.com/img/b/k/s0-rw/illus.png"',
+      'src="https://blogger.googleusercontent.com/img/b/k/s0-rw-lo-l95-e365/illus.png"',
     ),
   );
   assert.ok(!res.html.includes('data-hd-src'));

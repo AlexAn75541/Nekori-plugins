@@ -9,8 +9,10 @@ import { Plugin } from '@/types/plugin';
 
 const SITE = 'https://kaoritranslation.blogspot.com/';
 const PAGE_SIZE = 25;
-const CATALOG_CACHE_KEY = '__cache_catalog_v2';
+const CATALOG_CACHE_KEY = '__cache_catalog_v3';
 const LABELS_CACHE_KEY = '__cache_labels_v2';
+const SWR_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const MISSING_COVER_BUDGET_MS = 600;
 
 const EXCLUDED_PAGE_SLUGS = new Set([
   'p/pasang-iklan.html',
@@ -50,6 +52,13 @@ const GENERIC_LABELS = new Set([
   'projects',
 ]);
 
+const IMAGE_FORMAT_TOKENS = {
+  'webp-q95': 's0-rw-lo-l95-e365',
+  'webp-lossless': 's0-rw-e365',
+  raw: 's0-e365',
+} as const;
+
+type ImageFormat = keyof typeof IMAGE_FORMAT_TOKENS;
 type ChapterDiscovery = 'dynamic' | 'feed' | 'static';
 
 type BloggerEntry = {
@@ -80,11 +89,17 @@ type CatalogEntry = {
   name: string;
   path: string;
   rawCover?: string;
+  coverChecked?: boolean;
   updatedMs: number;
 };
 
+type StoredCatalog = {
+  entries: CatalogEntry[];
+  fetchedAt: number;
+};
+
 type CleanChapterOptions = {
-  webp: boolean;
+  imageFormat: ImageFormat;
   loadImages: boolean;
   cleanStyles: boolean;
 };
@@ -131,7 +146,7 @@ function isBloggerCdnHost(hostname: string): boolean {
 function optimizeImageUrl(
   value: string | undefined,
   pageUrl: string,
-  webp: boolean,
+  format: ImageFormat,
 ): string | undefined {
   if (!value?.trim()) return undefined;
   try {
@@ -147,14 +162,14 @@ function optimizeImageUrl(
     }
 
     if (isBloggerCdnHost(url.hostname)) {
-      const token = webp ? 's0-rw' : 's0';
+      const token = IMAGE_FORMAT_TOKENS[format];
       url.pathname = url.pathname
         .replace(
-          /\/(?:s\d+(?:-w\d+-h\d+)?|w\d+-h\d+)(?:-c)?(?:-rw)?(?=\/[^/]+$)/,
+          /\/(?:s\d+(?:-w\d+-h\d+)?|w\d+-h\d+)(?:-[a-z0-9]+)*(?=\/[^/]+$)/i,
           `/${token}`,
         )
         .replace(
-          /^(\/img\/a\/[^/=]+)(?:=[sw]\d+(?:-[wh]\d+)*(?:-c)?(?:-rw)?)?$/,
+          /^(\/img\/a\/[^/=]+)(?:=[sw]\d+(?:-[a-z0-9]+)*)?$/i,
           `$1=${token}`,
         );
     }
@@ -184,7 +199,7 @@ function extractAttr(tag: string, attr: string): string | undefined {
 function extractFirstImgSrcFromHtml(
   html: string,
   pageUrl: string,
-  webp: boolean,
+  format: ImageFormat,
 ): string | undefined {
   const imgRe = /<img\b[^>]*>/gi;
   let match: RegExpExecArray | null;
@@ -194,7 +209,7 @@ function extractFirstImgSrcFromHtml(
       extractAttr(tag, 'data-src') ??
       extractAttr(tag, 'data-original') ??
       extractAttr(tag, 'src');
-    const url = optimizeImageUrl(candidate, pageUrl, webp);
+    const url = optimizeImageUrl(candidate, pageUrl, format);
     if (url) return url;
   }
   return undefined;
@@ -203,15 +218,15 @@ function extractFirstImgSrcFromHtml(
 function extractFirstCover(
   $: ReturnType<typeof parseHTML>,
   pageUrl: string,
-  webp: boolean,
+  format: ImageFormat,
 ): string | undefined {
   let cover: string | undefined;
   $('img').each((_, el) => {
     const img = $(el);
     cover =
-      optimizeImageUrl(img.attr('data-src'), pageUrl, webp) ??
-      optimizeImageUrl(img.attr('data-original'), pageUrl, webp) ??
-      optimizeImageUrl(img.attr('src'), pageUrl, webp);
+      optimizeImageUrl(img.attr('data-src'), pageUrl, format) ??
+      optimizeImageUrl(img.attr('data-original'), pageUrl, format) ??
+      optimizeImageUrl(img.attr('src'), pageUrl, format);
     if (cover) return false;
   });
   return cover;
@@ -290,7 +305,7 @@ function cleanChapterHtml(
       const img = $(el);
       const raw =
         img.attr('data-src') || img.attr('data-original') || img.attr('src');
-      const opt = optimizeImageUrl(raw, pageUrl, opts.webp);
+      const opt = optimizeImageUrl(raw, pageUrl, opts.imageFormat);
       if (!opt) {
         img.remove();
         return;
@@ -379,8 +394,13 @@ class KaoriTranslationPlugin extends NekoriBasePlugin {
   name = 'Kaori Translation';
   icon = 'icon.png';
   site = SITE;
-  version = '1.2.2';
+  version = '1.3.0';
   webStorageUtilized = true;
+  imageRequestInit: Plugin.ImageRequestInit = {
+    headers: {
+      Accept: 'image/webp,image/*,*/*;q=0.8',
+    },
+  };
 
   pluginSettings: Plugin.PluginSettings = {
     fetchMode: {
@@ -402,10 +422,18 @@ class KaoriTranslationPlugin extends NekoriBasePlugin {
         { label: 'Static TOC only (Minimal requests)', value: 'static' },
       ],
     },
-    webpImages: {
-      value: true,
-      label: 'Use WebP on Blogger CDN (faster full-resolution loading)',
-      type: 'Switch',
+    imageFormat: {
+      value: 'webp-q95',
+      label: 'Full-resolution image format (Blogger CDN)',
+      type: 'Select',
+      options: [
+        {
+          label: 'WebP Q95 — Fast Full-Res (Recommended)',
+          value: 'webp-q95',
+        },
+        { label: 'Lossless WebP — Full-Res', value: 'webp-lossless' },
+        { label: 'Raw Uncompressed Original', value: 'raw' },
+      ],
     },
     loadChapterImages: {
       value: true,
@@ -448,10 +476,9 @@ class KaoriTranslationPlugin extends NekoriBasePlugin {
     },
   } satisfies Filters;
 
-  private catalogCache?: CacheEntry<CatalogEntry[]>;
+  private catalogCache?: StoredCatalog;
   private labelsCache?: CacheEntry<string[]>;
   private postsCache = new Map<string, CacheEntry<BloggerEntry[]>>();
-  private coverChecked = new Set<string>();
   private inFlight = new Map<string, Promise<unknown>>();
 
   private readStorage(key: string): unknown {
@@ -494,6 +521,15 @@ class KaoriTranslationPlugin extends NekoriBasePlugin {
   private getChapterDiscovery(): ChapterDiscovery {
     const val = this.getStringSetting('chapterDiscovery', 'dynamic');
     return val === 'feed' || val === 'static' ? val : 'dynamic';
+  }
+
+  private getImageFormat(): ImageFormat {
+    const fmt = this.getStringSetting('imageFormat', '');
+    if (fmt === 'webp-q95' || fmt === 'webp-lossless' || fmt === 'raw') {
+      return fmt;
+    }
+    if (this.readStorage('webpImages') === false) return 'raw';
+    return 'webp-q95';
   }
 
   private getCacheTtlMs(): number {
@@ -579,30 +615,66 @@ class KaoriTranslationPlugin extends NekoriBasePlugin {
     return catalog;
   }
 
-  private async getCatalog(): Promise<CatalogEntry[]> {
-    const ttl = this.getCacheTtlMs();
-    const now = Date.now();
-    if (ttl > 0) {
-      if (this.catalogCache && this.catalogCache.expiresAt > now) {
-        return this.catalogCache.value;
-      }
-      const stored = this.readStorage(CATALOG_CACHE_KEY);
-      if (Array.isArray(stored) && stored.length > 0) {
-        const entries = stored as CatalogEntry[];
-        this.catalogCache = { value: entries, expiresAt: now + ttl };
-        return entries;
-      }
-    }
+  private persistCatalog(ttl: number): void {
+    if (ttl <= 0 || !this.catalogCache) return;
+    this.writeStorage(
+      CATALOG_CACHE_KEY,
+      this.catalogCache,
+      Date.now() + SWR_MAX_AGE_MS,
+    );
+  }
 
+  private async refreshCatalog(ttl: number): Promise<CatalogEntry[]> {
     return this.coalesce('catalog', async () => {
       const entries = await this.fetchAllPagesSummary();
+      const prevByPath = new Map(
+        (this.catalogCache?.entries ?? []).map(e => [e.path, e]),
+      );
+      for (const entry of entries) {
+        const prev = prevByPath.get(entry.path);
+        if (prev) {
+          if (!entry.rawCover && prev.rawCover) entry.rawCover = prev.rawCover;
+          if (prev.coverChecked) entry.coverChecked = true;
+        }
+      }
       if (ttl > 0) {
-        const expiresAt = Date.now() + ttl;
-        this.catalogCache = { value: entries, expiresAt };
-        this.writeStorage(CATALOG_CACHE_KEY, entries, expiresAt);
+        this.catalogCache = { entries, fetchedAt: Date.now() };
+        this.persistCatalog(ttl);
       }
       return entries;
     });
+  }
+
+  private async getCatalog(): Promise<CatalogEntry[]> {
+    const ttl = this.getCacheTtlMs();
+    if (ttl > 0) {
+      let cached = this.catalogCache;
+      if (!cached) {
+        const stored = this.readStorage(CATALOG_CACHE_KEY) as
+          | Partial<StoredCatalog>
+          | undefined;
+        if (
+          stored &&
+          Array.isArray(stored.entries) &&
+          stored.entries.length > 0 &&
+          typeof stored.fetchedAt === 'number'
+        ) {
+          cached = {
+            entries: stored.entries,
+            fetchedAt: stored.fetchedAt,
+          };
+        }
+      }
+      if (cached) {
+        this.catalogCache = cached;
+        if (Date.now() - cached.fetchedAt > ttl) {
+          void this.refreshCatalog(ttl).catch(() => undefined);
+        }
+        return cached.entries;
+      }
+    }
+
+    return this.refreshCatalog(ttl);
   }
 
   private async getSiteLabels(): Promise<string[]> {
@@ -817,52 +889,49 @@ class KaoriTranslationPlugin extends NekoriBasePlugin {
     const missing = slice
       .filter(
         item =>
-          !item.rawCover &&
-          !this.coverChecked.has(item.path) &&
-          item.path.startsWith('p/'),
+          !item.rawCover && !item.coverChecked && item.path.startsWith('p/'),
       )
       .slice(0, 6);
     if (!missing.length) return;
 
-    let updated = false;
-    await Promise.all(
+    const work = Promise.all(
       missing.map(item =>
         this.coalesce(`cover:${item.path}`, async () => {
-          try {
-            const data = await this.fetchJson<BloggerFeedResponse>(
-              `${SITE}feeds/pages/default?alt=json&path=/${encodeURIComponent(item.path).replace(/%2F/g, '/')}`,
-            ).catch(() => null);
-            const html = data?.feed?.entry?.[0]?.content?.$t;
-            if (html) {
-              const found = extractFirstImgSrcFromHtml(
-                html,
-                SITE + item.path,
-                false,
-              );
-              if (found) {
-                item.rawCover = found;
-                updated = true;
-              }
-            }
-          } finally {
-            this.coverChecked.add(item.path);
+          const data = await this.fetchJson<BloggerFeedResponse>(
+            `${SITE}feeds/pages/default?alt=json&path=/${encodeURIComponent(item.path).replace(/%2F/g, '/')}`,
+          ).catch(() => null);
+          if (!data) return;
+          item.coverChecked = true;
+          const html = data.feed?.entry?.[0]?.content?.$t;
+          if (html) {
+            const found = extractFirstImgSrcFromHtml(
+              html,
+              SITE + item.path,
+              'raw',
+            );
+            if (found) item.rawCover = found;
           }
+          this.persistCatalog(this.getCacheTtlMs());
         }),
       ),
     );
 
-    const ttl = this.getCacheTtlMs();
-    if (updated && ttl > 0 && this.catalogCache) {
-      const expiresAt = Date.now() + ttl;
-      this.catalogCache.expiresAt = expiresAt;
-      this.writeStorage(CATALOG_CACHE_KEY, this.catalogCache.value, expiresAt);
-    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      work.finally(() => {
+        if (timer !== undefined) clearTimeout(timer);
+      }),
+      new Promise<void>(resolve => {
+        timer = setTimeout(resolve, MISSING_COVER_BUDGET_MS);
+      }),
+    ]);
+    void work.catch(() => undefined);
   }
 
   private toNovelItems(entries: CatalogEntry[]): Plugin.NovelItem[] {
-    const webp = this.getBoolSetting('webpImages', true);
+    const format = this.getImageFormat();
     return entries.map(entry => {
-      const cover = optimizeImageUrl(entry.rawCover, SITE + entry.path, webp);
+      const cover = optimizeImageUrl(entry.rawCover, SITE + entry.path, format);
       return {
         name: entry.name,
         path: entry.path,
@@ -964,7 +1033,7 @@ class KaoriTranslationPlugin extends NekoriBasePlugin {
     const cleanPath = novelPath.replace(/^\/+/, '');
     const pageUrl = SITE + cleanPath;
     const useFeed = this.useFeedMode();
-    const webp = this.getBoolSetting('webpImages', true);
+    const format = this.getImageFormat();
 
     let title = '';
     let bodyHtml = '';
@@ -1003,8 +1072,8 @@ class KaoriTranslationPlugin extends NekoriBasePlugin {
     const $ = parseHTML(`<div id="__body">${bodyHtml}</div>`);
     const body = $('#__body');
     const cover =
-      extractFirstCover($, pageUrl, webp) ??
-      optimizeImageUrl(thumbnail, pageUrl, webp);
+      extractFirstCover($, pageUrl, format) ??
+      optimizeImageUrl(thumbnail, pageUrl, format);
 
     let author: string | undefined;
     let artist: string | undefined;
@@ -1208,7 +1277,7 @@ class KaoriTranslationPlugin extends NekoriBasePlugin {
     const pageUrl = SITE + cleanPath;
     const useFeed = this.useFeedMode();
     const cleanOpts: CleanChapterOptions = {
-      webp: this.getBoolSetting('webpImages', true),
+      imageFormat: this.getImageFormat(),
       loadImages: this.getBoolSetting('loadChapterImages', true),
       cleanStyles: this.getBoolSetting('cleanChapterStyles', true),
     };

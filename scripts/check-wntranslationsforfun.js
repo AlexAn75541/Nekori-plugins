@@ -46,9 +46,11 @@ async function loadPlugin({ settings = {}, responses = {}, defaultPage } = {}) {
     requests.push(key);
 
     if (responses[key]) {
-      return typeof responses[key] === 'string'
-        ? new Response(responses[key])
-        : Response.json(responses[key]);
+      const val =
+        typeof responses[key] === 'function'
+          ? await responses[key](value)
+          : responses[key];
+      return typeof val === 'string' ? new Response(val) : Response.json(val);
     }
     if (path === 'feeds/pages/default' && defaultPage) {
       return Response.json(feed([defaultPage]));
@@ -94,6 +96,7 @@ async function parse({
   useFeedApi = true,
   fetchReleaseDates = true,
   chapterDiscovery = 'dynamic',
+  imageFormat,
   webpImages = false,
   responses = {},
   thumbnail,
@@ -121,6 +124,7 @@ async function parse({
       useFeedApi,
       fetchReleaseDates,
       chapterDiscovery,
+      ...(imageFormat ? { imageFormat } : {}),
       webpImages,
     },
     responses: mergedResponses,
@@ -270,14 +274,14 @@ assert.deepEqual(
   ['second', 'first', 'third'].map(postPath),
 );
 
-// Cover optimization, lazy missing-cover resolution, and progressive low-res -> full-res
+// Cover optimization, lazy missing-cover resolution, and full-res formats
 const cdn = 'https://blogger.googleusercontent.com';
 for (const [thumbnail, html, cover] of [
-  [`${cdn}/img/a/id=s72-c`, '<p>Synopsis</p>', `${cdn}/img/a/id=s0`],
+  [`${cdn}/img/a/id=s72-c`, '<p>Synopsis</p>', `${cdn}/img/a/id=s0-e365`],
   [
     `${cdn}/img/b/id/s72-w434-h640-c/cover.jpg`,
     `<a href="${cdn}/img/b/id/s1200/cover.jpg"><img src="${cdn}/img/b/id/w434-h640/cover.jpg"></a>`,
-    `${cdn}/img/b/id/s0/cover.jpg`,
+    `${cdn}/img/b/id/s0-e365/cover.jpg`,
   ],
   [
     undefined,
@@ -301,7 +305,7 @@ for (const [thumbnail, html, cover] of [
     thumbnail,
     chapterDiscovery: 'static',
     fetchReleaseDates: false,
-    webpImages: false,
+    webpImages: false, // Legacy setting without imageFormat -> raw (s0-e365)
     responses: {},
   };
   assert.equal((await parse(fixture)).cover, cover);
@@ -318,18 +322,19 @@ for (const [thumbnail, html, cover] of [
   });
   assert.equal(popular[0]?.name, fixture.title);
   const expectedListCover = thumbnail
-    ? thumbnail.replace(/=s72-c$/, '=s0').replace(/\/s72[^/]*\//, '/s0/')
+    ? thumbnail
+        .replace(/=s72-c$/, '=s0-e365')
+        .replace(/\/s72[^/]*\//, '/s0-e365/')
     : cover;
   assert.equal(popular[0]?.cover, expectedListCover);
   assert.deepEqual(searched, popular);
   assert.equal(listReqs[0], 'feeds/pages/summary');
 }
 
-// Default direct full-res WebP + showLatestNovels + parseChapter style/image controls
+// Default imageFormat ('webp-q95' -> s0-rw-lo-l95-e365), webp-lossless, imageRequestInit, showLatestNovels
 {
   const { plugin } = await loadPlugin({
     settings: {
-      webpImages: true,
       cleanChapterStyles: true,
       loadChapterImages: true,
     },
@@ -343,7 +348,7 @@ for (const [thumbnail, html, cover] of [
         {
           title: { $t: '[WN] Beta' },
           link: [{ rel: 'alternate', href: `${site}p/beta.html` }],
-          media$thumbnail: { url: `${cdn}/img/b/beta/s72-c/b.png` },
+          media$thumbnail: { url: `${cdn}/img/a/beta=s72-c` },
         },
       ]),
       [`${categories}:1`]: feed([
@@ -361,6 +366,8 @@ for (const [thumbnail, html, cover] of [
     },
   });
 
+  assert.ok(plugin.imageRequestInit?.headers?.Accept?.includes('image/webp'));
+
   const latest = await plugin.popularNovels(1, {
     showLatestNovels: true,
     filters: { type: { value: 'all' } },
@@ -369,7 +376,8 @@ for (const [thumbnail, html, cover] of [
     latest.map(n => n.name),
     ['[WN] Beta', '[LN] Alpha'],
   );
-  assert.equal(latest[0].cover, `${cdn}/img/b/beta/s0-rw/b.png`);
+  assert.equal(latest[0].cover, `${cdn}/img/a/beta=s0-rw-lo-l95-e365`);
+  assert.equal(latest[1].cover, `${cdn}/img/b/alpha/s0-rw-lo-l95-e365/a.png`);
 
   const lnOnly = await plugin.popularNovels(1, {
     showLatestNovels: false,
@@ -388,13 +396,135 @@ for (const [thumbnail, html, cover] of [
   assert.ok(ch.html.includes('style="text-align:center"'));
   assert.ok(
     ch.html.includes(
-      'src="https://blogger.googleusercontent.com/img/b/x/s0-rw/pic.png"',
+      'src="https://blogger.googleusercontent.com/img/b/x/s0-rw-lo-l95-e365/pic.png"',
     ),
   );
   assert.ok(!ch.html.includes('data-hd-src'));
   assert.ok(ch.html.includes('src="https://example.com/ext.jpg"'));
   assert.ok(ch.html.includes('loading="lazy"'));
   assert.ok(!ch.html.includes('<a '));
+}
+
+// webp-lossless (s0-rw-e365) + idempotent composite token rewrite
+{
+  const { plugin } = await loadPlugin({
+    settings: { imageFormat: 'webp-lossless' },
+    responses: {
+      'feeds/pages/summary': feed([
+        {
+          title: { $t: 'Lossless' },
+          link: [{ rel: 'alternate', href: `${site}p/l.html` }],
+          media$thumbnail: {
+            url: `${cdn}/img/b/l/s0-rw-lo-l95-e365/cover.png`,
+          },
+        },
+      ]),
+    },
+  });
+  const list = await plugin.popularNovels(1);
+  assert.equal(list[0].cover, `${cdn}/img/b/l/s0-rw-e365/cover.png`);
+}
+
+// SWR stale cache returns 0ms, refreshes in background preserving rawCover & coverChecked, and respects cacheTtlMinutes='0'
+{
+  const staleStore = {
+    cacheTtlMinutes: '15',
+    __cache_catalog_v3: {
+      entries: [
+        {
+          name: 'Cached Novel',
+          path: 'p/cached.html',
+          rawCover: `${cdn}/img/b/cached/s72-c/c.png`,
+          coverChecked: true,
+          updatedMs: 1,
+        },
+      ],
+      fetchedAt: Date.now() - 3_600_000,
+    },
+  };
+  const { plugin, requests } = await loadPlugin({
+    settings: staleStore,
+    responses: {
+      'feeds/pages/summary': feed([
+        {
+          title: { $t: 'Cached Novel' },
+          link: [{ rel: 'alternate', href: `${site}p/cached.html` }],
+        },
+      ]),
+    },
+  });
+  const swrList = await plugin.popularNovels(1);
+  assert.equal(swrList[0].name, 'Cached Novel');
+  assert.equal(swrList[0].cover, `${cdn}/img/b/cached/s0-rw-lo-l95-e365/c.png`);
+  await new Promise(r => setTimeout(r, 30));
+  assert.deepEqual(requests, ['feeds/pages/summary']);
+  // Background refresh preserved rawCover & coverChecked
+  const second = await plugin.popularNovels(1);
+  assert.equal(second[0].cover, `${cdn}/img/b/cached/s0-rw-lo-l95-e365/c.png`);
+  assert.equal(requests.length, 1);
+
+  // cacheTtlMinutes='0' bypasses cache completely
+  const { plugin: noCachePlugin, requests: noCacheReqs } = await loadPlugin({
+    settings: { ...staleStore, cacheTtlMinutes: '0' },
+    responses: {
+      'feeds/pages/summary': feed([
+        {
+          title: { $t: 'Fresh Novel' },
+          link: [{ rel: 'alternate', href: `${site}p/fresh.html` }],
+          media$thumbnail: { url: `${cdn}/img/b/fresh/s72-c/f.png` },
+        },
+      ]),
+    },
+  });
+  const fresh = await noCachePlugin.popularNovels(1);
+  assert.equal(fresh[0].name, 'Fresh Novel');
+  assert.deepEqual(noCacheReqs, ['feeds/pages/summary']);
+}
+
+// Non-blocking 600ms missing-cover deadline + persistent negative coverChecked
+{
+  const sharedSettings = { cacheTtlMinutes: '15' };
+  let slowSettled = false;
+  const { plugin, store } = await loadPlugin({
+    settings: sharedSettings,
+    responses: {
+      'feeds/pages/summary': feed([
+        {
+          title: { $t: 'No Cover Slow' },
+          link: [{ rel: 'alternate', href: `${site}p/slow-nocover.html` }],
+        },
+      ]),
+      'feeds/pages/default?path=/p/slow-nocover.html': async () => {
+        await new Promise(r => setTimeout(r, 750));
+        slowSettled = true;
+        return feed([
+          {
+            title: { $t: 'No Cover Slow' },
+            content: { $t: '<p>Text only</p>' },
+          },
+        ]);
+      },
+    },
+  });
+  const t0 = Date.now();
+  const list = await plugin.popularNovels(1);
+  const elapsed = Date.now() - t0;
+  assert.equal(list[0].name, 'No Cover Slow');
+  assert.ok(elapsed < 720, `Expected <720ms non-blocking, got ${elapsed}ms`);
+  assert.equal(slowSettled, false);
+
+  await new Promise(r => setTimeout(r, 250));
+  assert.equal(slowSettled, true);
+
+  // Fresh instance reading persisted storage skips slow-nocover lookup
+  const persisted = Object.fromEntries(store.entries());
+  const { plugin: warmPlugin, requests: warmReqs } = await loadPlugin({
+    settings: persisted,
+    responses: {},
+  });
+  const warmList = await warmPlugin.popularNovels(1);
+  assert.equal(warmList[0].name, 'No Cover Slow');
+  assert.deepEqual(warmReqs, []);
 }
 
 // loadChapterImages: false strips chapter images
