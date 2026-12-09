@@ -108,12 +108,10 @@ const chapterSuffix =
   /\s+(?:vol(?:ume)?\.?\s*\d|ch(?:apter)?\.?\s*\d|v\d+c\d|prologue\b|epilogue\b|afterword\b|illustrations?\b|interlude\b|extra\b).*$/i;
 
 function toRelativePath(url: string): string {
-  try {
-    const parsed = new URL(url, SITE);
-    return parsed.pathname.replace(/^\/+/, '');
-  } catch {
-    return url.replace(SITE, '').replace(/^\/+/, '');
-  }
+  return url
+    .replace(/^https?:\/\/[^/?#]+/i, '')
+    .split(/[?#]/)[0]
+    .replace(/^\/+/, '');
 }
 
 function isChapterPostUrl(href: string): boolean {
@@ -143,40 +141,71 @@ function isBloggerCdnHost(hostname: string): boolean {
   );
 }
 
+function resolveHttpUrl(raw: string, pageUrl: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  let resolved: string;
+  if (/^https?:\/\//i.test(trimmed)) {
+    resolved = trimmed;
+  } else if (trimmed.startsWith('//')) {
+    resolved = `https:${trimmed}`;
+  } else if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+    return undefined;
+  } else {
+    const baseMatch = pageUrl.match(/^(https?:\/\/[^/?#]+)(\/[^?#]*)?/i);
+    if (!baseMatch) return undefined;
+    const origin = baseMatch[1];
+    const basePath = baseMatch[2] || '/';
+    const suffixMatch = trimmed.match(/^([^?#]*)(.*)$/);
+    const relPath = suffixMatch?.[1] ?? '';
+    const suffix = suffixMatch?.[2] ?? '';
+    const joined = relPath.startsWith('/')
+      ? relPath
+      : `${basePath.replace(/[^/]*$/, '')}${relPath}`;
+    const segs: string[] = [];
+    for (const part of joined.split('/')) {
+      if (!part || part === '.') continue;
+      if (part === '..') segs.pop();
+      else segs.push(part);
+    }
+    resolved = `${origin}/${segs.join('/')}${suffix}`;
+  }
+  if (/^https?:\/\/[^/?#]*@/i.test(resolved)) return undefined;
+  return resolved;
+}
+
 function optimizeImageUrl(
   value: string | undefined,
   pageUrl: string,
   format: ImageFormat,
 ): string | undefined {
   if (!value?.trim()) return undefined;
-  try {
-    const url = new URL(value.trim(), pageUrl);
-    if (
-      (url.protocol !== 'http:' && url.protocol !== 'https:') ||
-      url.username ||
-      url.password ||
-      /\/transparent\.gif$/i.test(url.pathname) ||
-      url.href.includes('kaoritranslation-Sharable-Profile')
-    ) {
-      return undefined;
-    }
-
-    if (isBloggerCdnHost(url.hostname)) {
-      const token = IMAGE_FORMAT_TOKENS[format];
-      url.pathname = url.pathname
-        .replace(
-          /\/(?:s\d+(?:-w\d+-h\d+)?|w\d+-h\d+)(?:-[a-z0-9]+)*(?=\/[^/]+$)/i,
-          `/${token}`,
-        )
-        .replace(
-          /^(\/img\/a\/[^/=]+)(?:=[sw]\d+(?:-[a-z0-9]+)*)?$/i,
-          `$1=${token}`,
-        );
-    }
-    return url.href;
-  } catch {
+  const resolved = resolveHttpUrl(value, pageUrl);
+  if (!resolved) return undefined;
+  const parts = resolved.match(/^(https?:\/\/)([^/?#]+)(\/[^?#]*)?(.*)$/i);
+  if (!parts) return undefined;
+  const [, proto, host, pathname = '', rest = ''] = parts;
+  if (
+    /\/transparent\.gif$/i.test(pathname) ||
+    resolved.includes('kaoritranslation-Sharable-Profile')
+  ) {
     return undefined;
   }
+  const hostname = host.replace(/:\d+$/, '').toLowerCase();
+  if (isBloggerCdnHost(hostname)) {
+    const token = IMAGE_FORMAT_TOKENS[format];
+    const nextPath = pathname
+      .replace(
+        /\/(?:s\d+(?:-w\d+-h\d+)?|w\d+-h\d+)(?:-[a-z0-9]+)*(?=\/[^/]+$)/i,
+        `/${token}`,
+      )
+      .replace(
+        /^(\/img\/a\/[^/=]+)(?:=[sw]\d+(?:-[a-z0-9]+)*)?$/i,
+        `$1=${token}`,
+      );
+    return `${proto}${host}${nextPath}${rest}`;
+  }
+  return resolved;
 }
 
 function decodeHtmlAttr(val: string): string {
@@ -249,11 +278,10 @@ function isExcludedPage(title: string, path: string): boolean {
 
 function isImageHref(href: string): boolean {
   if (/\.(?:png|jpe?g|webp|gif)(?:[?#].*)?$/i.test(href)) return true;
-  try {
-    return isBloggerCdnHost(new URL(href, SITE).hostname);
-  } catch {
-    return false;
-  }
+  const hostMatch = href.match(/^(?:https?:)?\/\/([^/?#]+)/i);
+  return hostMatch
+    ? isBloggerCdnHost(hostMatch[1].replace(/:\d+$/, '').toLowerCase())
+    : false;
 }
 
 function pickSeriesLabel(
@@ -394,7 +422,7 @@ class KaoriTranslationPlugin extends NekoriBasePlugin {
   name = 'Kaori Translation';
   icon = 'icon.png';
   site = SITE;
-  version = '1.3.0';
+  version = '1.3.1';
   webStorageUtilized = true;
   imageRequestInit: Plugin.ImageRequestInit = {
     headers: {

@@ -25,7 +25,11 @@ const feed = (entry, total = entry.length, category) => ({
   feed: { entry, 'openSearch$totalResults': { $t: String(total) }, category },
 });
 
-async function loadPlugin({ settings = {}, responses = {} } = {}) {
+async function loadPlugin({
+  settings = {},
+  responses = {},
+  urlImpl = URL,
+} = {}) {
   const module = { exports: {} };
   const requests = [];
   const store = new Map(Object.entries(settings));
@@ -56,6 +60,7 @@ async function loadPlugin({ settings = {}, responses = {} } = {}) {
     'require',
     'module',
     'exports',
+    'URL',
     outputFiles[0].text,
   )(
     name => {
@@ -82,6 +87,7 @@ async function loadPlugin({ settings = {}, responses = {} } = {}) {
     },
     module,
     module.exports,
+    urlImpl,
   );
   return { plugin: module.exports.default, requests };
 }
@@ -272,6 +278,55 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
   const res = await plugin.parseChapter('2026/01/ch-1.html');
   assert.ok(!res.html.includes('<img'));
   assert.ok(res.html.includes('<p>Body</p>'));
+}
+
+// 4. Broken React Native / Hermes URL shim must not leave s72-c thumbnails unrewritten
+{
+  class BrokenRNURL {
+    constructor(u) {
+      this.href = String(u);
+      Object.defineProperties(this, {
+        hostname: { get: () => '' },
+        pathname: {
+          get: () => '',
+          set: () => {
+            /* no-op on RN shim */
+          },
+        },
+      });
+    }
+  }
+  const { plugin } = await loadPlugin({
+    urlImpl: BrokenRNURL,
+    settings: { chapterDiscovery: 'static', fetchReleaseDates: false },
+    responses: {
+      'feeds/pages/summary': feed([
+        {
+          title: { $t: 'RN Img B' },
+          link: [{ rel: 'alternate', href: `${site}p/b.html` }],
+          media$thumbnail: { url: `${cdn}/img/b/b/s72-c/cover.png` },
+        },
+        {
+          title: { $t: 'RN Img A' },
+          link: [{ rel: 'alternate', href: `${site}p/a.html` }],
+          media$thumbnail: { url: `${cdn}/img/a/a=s72-c` },
+        },
+      ]),
+      'feeds/pages/default?path=/p/b.html': feed([
+        {
+          title: { $t: 'RN Img B' },
+          content: {
+            $t: `<img src="../covers/actual.jpg"><a href="${site}2026/01/c1.html">Ch 1</a>`,
+          },
+        },
+      ]),
+    },
+  });
+  const list = await plugin.popularNovels(1);
+  assert.equal(list[0].cover, `${cdn}/img/b/b/s0-rw-lo-l95-e365/cover.png`);
+  assert.equal(list[1].cover, `${cdn}/img/a/a=s0-rw-lo-l95-e365`);
+  const novel = await plugin.parseNovel('p/b.html');
+  assert.equal(novel.cover, `${site}covers/actual.jpg`);
 }
 
 console.log(
