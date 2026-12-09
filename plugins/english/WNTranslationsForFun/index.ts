@@ -1,4 +1,5 @@
 import { fetchApi } from '@libs/fetch';
+import { Filters, FilterTypes } from '@libs/filterInputs';
 import { NovelStatus } from '@libs/novelStatus';
 import { storage } from '@libs/storage';
 import { NekoriBasePlugin } from '@nekori/plugin';
@@ -8,7 +9,37 @@ import { Plugin } from '@/types/plugin';
 
 const SITE = 'https://wntranslationsforfun.blogspot.com/';
 const PAGE_SIZE = 25;
-const FEED_CACHE_TTL_MS = 5 * 60 * 1000;
+const CATALOG_CACHE_KEY = '__cache_catalog_v2';
+const LABELS_CACHE_KEY = '__cache_labels_v2';
+
+const GENERIC_LABELS = new Set([
+  'wn',
+  'ln',
+  'light novel',
+  'web novel',
+  'novel',
+  'manga',
+  'ongoing',
+  'completed',
+  'complete',
+  'hiatus',
+  'drop',
+  'dropped',
+  'english',
+  'eng',
+  'project',
+  'projects',
+]);
+
+const IMAGE_SIZES = {
+  fast: { list: 320, detail: 480, chapter: 640 },
+  balanced: { list: 480, detail: 800, chapter: 1024 },
+  high: { list: 640, detail: 1200, chapter: 1600 },
+  original: { list: 0, detail: 0, chapter: 0 },
+} as const;
+
+type ImageQuality = keyof typeof IMAGE_SIZES;
+type ChapterDiscovery = 'dynamic' | 'feed' | 'static';
 
 type BloggerEntry = {
   title?: { $t?: string };
@@ -33,6 +64,23 @@ type CacheEntry<T> = {
   value: T;
   expiresAt: number;
 };
+
+type CatalogEntry = {
+  name: string;
+  path: string;
+  rawCover?: string;
+  updatedMs: number;
+};
+
+type CleanChapterOptions = {
+  imageSize: number;
+  webp: boolean;
+  loadImages: boolean;
+  cleanStyles: boolean;
+};
+
+const chapterSuffix =
+  /\s+(?:vol(?:ume)?\.?\s*\d|ch(?:apter)?\.?\s*\d|v\d+c\d|prologue\b|epilogue\b|afterword\b|illustrations?\b|interlude\b|extra\b).*$/i;
 
 function toRelativePath(url: string): string {
   try {
@@ -59,13 +107,19 @@ function seriesKey(title: string): string {
     .replace(/[\s~_.:;!?–—,/-]+/g, '');
 }
 
-const chapterSuffix =
-  /\s+(?:vol(?:ume)?\.?\s*\d|ch(?:apter)?\.?\s*\d|v\d+c\d|prologue\b|epilogue\b|afterword\b|illustrations?\b|interlude\b|extra\b).*$/i;
+function isBloggerCdnHost(hostname: string): boolean {
+  return (
+    hostname === 'blogger.googleusercontent.com' ||
+    /(?:^|\.)bp\.blogspot\.com$/i.test(hostname) ||
+    /^lh\d+\.googleusercontent\.com$/i.test(hostname)
+  );
+}
 
-function coverUrl(
+function optimizeImageUrl(
   value: string | undefined,
   pageUrl: string,
   size: number,
+  webp: boolean,
 ): string | undefined {
   if (!value?.trim()) return undefined;
   try {
@@ -79,17 +133,24 @@ function coverUrl(
       return undefined;
     }
 
-    if (url.hostname === 'blogger.googleusercontent.com') {
-      // Blogger uses both path segments and =size suffixes for image variants.
-      url.pathname = url.pathname
-        .replace(
-          /\/(?:s\d+(?:-w\d+-h\d+)?|w\d+-h\d+)(?:-c)?(?=\/[^/]+$)/,
-          `/s${size}`,
-        )
-        .replace(
-          /^(\/img\/a\/[^/=]+)(?:=[sw]\d+(?:-[wh]\d+)*(?:-c)?)?$/,
-          `$1=s${size}`,
-        );
+    if (isBloggerCdnHost(url.hostname)) {
+      if (size === 0) {
+        url.pathname = url.pathname
+          .replace(/\/s72(?:-w\d+-h\d+)?(?:-c)?(?=\/[^/]+$)/, '/s0')
+          .replace(/^(\/img\/a\/[^/=]+)=s72(?:-c)?$/, '$1=s0');
+      } else {
+        const token = webp ? `s${size}-rw` : `s${size}`;
+        // Blogger uses both path segments and =size suffixes for image variants.
+        url.pathname = url.pathname
+          .replace(
+            /\/(?:s\d+(?:-w\d+-h\d+)?|w\d+-h\d+)(?:-c)?(?:-rw)?(?=\/[^/]+$)/,
+            `/${token}`,
+          )
+          .replace(
+            /^(\/img\/a\/[^/=]+)(?:=[sw]\d+(?:-[wh]\d+)*(?:-c)?(?:-rw)?)?$/,
+            `$1=${token}`,
+          );
+      }
     }
     return url.href;
   } catch {
@@ -97,17 +158,56 @@ function coverUrl(
   }
 }
 
+function decodeHtmlAttr(val: string): string {
+  return val
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+function extractAttr(tag: string, attr: string): string | undefined {
+  const re = new RegExp(
+    `\\b${attr}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`,
+    'i',
+  );
+  const m = tag.match(re);
+  const raw = m?.[1] ?? m?.[2] ?? m?.[3];
+  return raw ? decodeHtmlAttr(raw.trim()) : undefined;
+}
+
+function extractFirstImgSrcFromHtml(
+  html: string,
+  pageUrl: string,
+  size: number,
+  webp: boolean,
+): string | undefined {
+  const imgRe = /<img\b[^>]*>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = imgRe.exec(html)) !== null) {
+    const tag = match[0];
+    const candidate =
+      extractAttr(tag, 'data-src') ??
+      extractAttr(tag, 'data-original') ??
+      extractAttr(tag, 'src');
+    const url = optimizeImageUrl(candidate, pageUrl, size, webp);
+    if (url) return url;
+  }
+  return undefined;
+}
+
 function extractFirstCover(
   $: ReturnType<typeof parseHTML>,
   pageUrl: string,
   size: number,
+  webp: boolean,
 ): string | undefined {
   let cover: string | undefined;
   $('img').each((_, el) => {
     const img = $(el);
     cover =
-      coverUrl(img.attr('data-src'), pageUrl, size) ??
-      coverUrl(img.attr('src'), pageUrl, size);
+      optimizeImageUrl(img.attr('data-src'), pageUrl, size, webp) ??
+      optimizeImageUrl(img.attr('data-original'), pageUrl, size, webp) ??
+      optimizeImageUrl(img.attr('src'), pageUrl, size, webp);
     if (cover) return false;
   });
   return cover;
@@ -118,7 +218,43 @@ function dateFallbackFromPath(path: string): string | null {
   return match ? `${match[1]}-${match[2]}-01` : null;
 }
 
-function cleanChapterHtml(rawHtml: string): string {
+function isImageHref(href: string): boolean {
+  if (/\.(?:png|jpe?g|webp|gif)(?:[?#].*)?$/i.test(href)) return true;
+  try {
+    return isBloggerCdnHost(new URL(href, SITE).hostname);
+  } catch {
+    return false;
+  }
+}
+
+function matchesTypeFilter(title: string, filter: string): boolean {
+  if (filter === 'ln') return /\[ln\]|\((?:ln|light novel)\)/i.test(title);
+  if (filter === 'wn') return /\[wn\]|\((?:wn|web novel)\)/i.test(title);
+  return true;
+}
+
+function pickSeriesLabel(
+  categories: { term?: string }[] | undefined,
+  titleKey: string,
+  shortKey: string,
+): string | undefined {
+  const terms = (categories ?? [])
+    .map(c => c.term?.trim() ?? '')
+    .filter(t => t && !GENERIC_LABELS.has(t.toLowerCase()));
+  if (!terms.length) return undefined;
+  return (
+    terms.find(t => {
+      const k = seriesKey(t);
+      return k === titleKey || k === shortKey;
+    }) ?? terms[0]
+  );
+}
+
+function cleanChapterHtml(
+  rawHtml: string,
+  pageUrl: string,
+  opts: CleanChapterOptions,
+): string {
   const $ = parseHTML(`<div id="__root">${rawHtml}</div>`);
   const root = $('#__root');
   root
@@ -126,6 +262,107 @@ function cleanChapterHtml(rawHtml: string): string {
       'script, style, noscript, iframe, ins, .adsbygoogle, .post-footer, .share-buttons, .sharedaddy, .meta-actions, a[name="more"]',
     )
     .remove();
+
+  if (!opts.loadImages) {
+    root.find('img, figure').remove();
+    root.find('.separator').each((_, el) => {
+      const sep = $(el);
+      if (
+        !sep.children().length &&
+        !sep
+          .text()
+          .replace(/\u00a0/g, '')
+          .trim()
+      ) {
+        sep.remove();
+      }
+    });
+  } else {
+    root.find('img').each((_, el) => {
+      const img = $(el);
+      const raw =
+        img.attr('data-src') || img.attr('data-original') || img.attr('src');
+      const opt = optimizeImageUrl(raw, pageUrl, opts.imageSize, opts.webp);
+      if (!opt) {
+        img.remove();
+        return;
+      }
+      img.attr('src', opt);
+      img.attr('loading', 'lazy');
+      img.attr('decoding', 'async');
+      img.removeAttr('data-src');
+      img.removeAttr('data-original');
+      img.removeAttr('srcset');
+      img.removeAttr('border');
+      img.removeAttr('width');
+      img.removeAttr('height');
+      img.removeAttr('data-original-width');
+      img.removeAttr('data-original-height');
+
+      const parent = img.parent();
+      if (
+        parent.is('a') &&
+        parent.children().length === 1 &&
+        !parent.text().trim() &&
+        isImageHref(parent.attr('href') ?? '')
+      ) {
+        parent.replaceWith(img);
+      }
+    });
+  }
+
+  if (opts.cleanStyles) {
+    root.find('span, font').each((_, el) => {
+      const node = $(el);
+      const style = node.attr('style') ?? '';
+      const isItalic = /font-style\s*:\s*italic/i.test(style);
+      const isBold = /font-weight\s*:\s*(?:bold|[6-9]00)/i.test(style);
+      if (isItalic) node.wrapInner('<em></em>');
+      if (isBold) node.wrapInner('<strong></strong>');
+      node
+        .removeAttr('style')
+        .removeAttr('class')
+        .removeAttr('id')
+        .removeAttr('dir')
+        .removeAttr('face')
+        .removeAttr('size')
+        .removeAttr('color');
+      const attribs = (el as unknown as { attribs?: Record<string, string> })
+        .attribs;
+      if (!attribs || Object.keys(attribs).length === 0) {
+        node.replaceWith(node.contents());
+      }
+    });
+
+    root
+      .find('p, div, blockquote, li, h1, h2, h3, h4, h5, h6')
+      .each((_, el) => {
+        const node = $(el);
+        const id = node.attr('id');
+        if (id?.startsWith('docs-internal-guid-')) node.removeAttr('id');
+        node.removeAttr('dir');
+        const style = node.attr('style') ?? '';
+        if (/text-align\s*:\s*center/i.test(style)) {
+          node.attr('style', 'text-align:center');
+        } else {
+          node.removeAttr('style');
+        }
+      });
+
+    root.find('p, div').each((_, el) => {
+      const node = $(el);
+      if (
+        node.find('img, br, hr').length === 0 &&
+        !node
+          .text()
+          .replace(/\u00a0/g, '')
+          .trim()
+      ) {
+        node.remove();
+      }
+    });
+  }
+
   return root.html() ?? '';
 }
 
@@ -134,13 +371,53 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
   name = 'WN Translations For Fun';
   icon = 'icon.png';
   site = SITE;
-  version = '1.0.3';
+  version = '1.1.0';
   webStorageUtilized = true;
 
   pluginSettings: Plugin.PluginSettings = {
-    useFeedApi: {
+    fetchMode: {
+      value: 'feed',
+      label: 'Fetch mode',
+      type: 'Select',
+      options: [
+        { label: 'Fast JSON Feed (Recommended)', value: 'feed' },
+        { label: 'Direct HTML Page', value: 'html' },
+      ],
+    },
+    chapterDiscovery: {
+      value: 'dynamic',
+      label: 'Chapter list parsing',
+      type: 'Select',
+      options: [
+        { label: 'Dynamic (TOC + Live Feed updates)', value: 'dynamic' },
+        { label: 'Live Feed only (Fastest, always latest)', value: 'feed' },
+        { label: 'Static TOC only (Minimal requests)', value: 'static' },
+      ],
+    },
+    imageQuality: {
+      value: 'balanced',
+      label: 'Image & cover quality',
+      type: 'Select',
+      options: [
+        { label: 'Fast / Data Saver (480px)', value: 'fast' },
+        { label: 'Balanced (800px, Recommended)', value: 'balanced' },
+        { label: 'High (1200px)', value: 'high' },
+        { label: 'Original (Uncompressed)', value: 'original' },
+      ],
+    },
+    webpImages: {
       value: true,
-      label: 'Fast JSON Feed mode (skip theme HTML)',
+      label: 'Use WebP images on Blogger CDN (faster loading)',
+      type: 'Switch',
+    },
+    loadChapterImages: {
+      value: true,
+      label: 'Load illustrations inside chapters',
+      type: 'Switch',
+    },
+    cleanChapterStyles: {
+      value: true,
+      label: 'Clean inline fonts & styles (faster, respects reader theme)',
       type: 'Switch',
     },
     fetchReleaseDates: {
@@ -148,15 +425,94 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
       label: 'Fetch exact chapter release dates',
       type: 'Switch',
     },
+    cacheTtlMinutes: {
+      value: '15',
+      label: 'Catalog & feed cache duration',
+      type: 'Select',
+      options: [
+        { label: 'Off (Always fetch fresh)', value: '0' },
+        { label: '5 minutes', value: '5' },
+        { label: '15 minutes (Recommended)', value: '15' },
+        { label: '1 hour', value: '60' },
+      ],
+    },
   };
 
-  private pagesCache?: CacheEntry<Plugin.NovelItem[]>;
+  filters = {
+    type: {
+      type: FilterTypes.Picker,
+      label: 'Format',
+      value: 'all',
+      options: [
+        { label: 'All', value: 'all' },
+        { label: 'Light Novel (LN)', value: 'ln' },
+        { label: 'Web Novel (WN)', value: 'wn' },
+      ],
+    },
+  } satisfies Filters;
+
+  private catalogCache?: CacheEntry<CatalogEntry[]>;
+  private labelsCache?: CacheEntry<string[]>;
   private postsCache = new Map<string, CacheEntry<BloggerEntry[]>>();
+  private coverChecked = new Set<string>();
   private inFlight = new Map<string, Promise<unknown>>();
 
-  private getSetting(key: string, fallback: boolean): boolean {
-    const val = storage.get(key);
+  private readStorage(key: string): unknown {
+    try {
+      return storage.get(key);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private writeStorage(key: string, value: unknown, expiresAt: number): void {
+    try {
+      (
+        storage as {
+          set?: (k: string, v: unknown, expires?: number) => void;
+        }
+      ).set?.(key, value, expiresAt);
+    } catch {
+      // Ignore storage write errors in restricted/mock environments.
+    }
+  }
+
+  private getBoolSetting(key: string, fallback: boolean): boolean {
+    const val = this.readStorage(key);
     return typeof val === 'boolean' ? val : fallback;
+  }
+
+  private getStringSetting(key: string, fallback: string): string {
+    const val = this.readStorage(key);
+    return typeof val === 'string' && val ? val : fallback;
+  }
+
+  private useFeedMode(): boolean {
+    const mode = this.getStringSetting('fetchMode', '');
+    if (mode === 'html') return false;
+    if (mode === 'feed') return true;
+    return this.getBoolSetting('useFeedApi', true);
+  }
+
+  private getChapterDiscovery(): ChapterDiscovery {
+    const val = this.getStringSetting('chapterDiscovery', 'dynamic');
+    return val === 'feed' || val === 'static' ? val : 'dynamic';
+  }
+
+  private getImageConfig() {
+    const quality = this.getStringSetting('imageQuality', 'balanced');
+    const sizes =
+      IMAGE_SIZES[
+        quality in IMAGE_SIZES ? (quality as ImageQuality) : 'balanced'
+      ];
+    const webp = this.getBoolSetting('webpImages', true);
+    return { sizes, webp };
+  }
+
+  private getCacheTtlMs(): number {
+    const raw = this.readStorage('cacheTtlMinutes');
+    const mins = Number(raw ?? '15');
+    return Number.isFinite(mins) && mins >= 0 ? mins * 60_000 : 15 * 60_000;
   }
 
   private async coalesce<T>(key: string, loader: () => Promise<T>): Promise<T> {
@@ -179,89 +535,226 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
     return (await res.json()) as T;
   }
 
-  private async getCatalog(): Promise<Plugin.NovelItem[]> {
-    const now = Date.now();
-    if (this.pagesCache && this.pagesCache.expiresAt > now) {
-      return this.pagesCache.value;
+  private async fetchAllPagesSummary(): Promise<CatalogEntry[]> {
+    const first = await this.fetchJson<BloggerFeedResponse>(
+      `${SITE}feeds/pages/summary?alt=json&max-results=150&start-index=1`,
+    );
+    const allEntries: BloggerEntry[] = [...(first.feed?.entry ?? [])];
+    const total = Number(first.feed?.openSearch$totalResults?.$t);
+
+    if (
+      Number.isFinite(total) &&
+      total > allEntries.length &&
+      allEntries.length > 0
+    ) {
+      const starts: number[] = [];
+      for (
+        let idx = 1 + allEntries.length;
+        idx <= total && starts.length < 10;
+        idx += 150
+      ) {
+        starts.push(idx);
+      }
+      for (let i = 0; i < starts.length; i += 4) {
+        const batch = await Promise.all(
+          starts
+            .slice(i, i + 4)
+            .map(startIdx =>
+              this.fetchJson<BloggerFeedResponse>(
+                `${SITE}feeds/pages/summary?alt=json&max-results=150&start-index=${startIdx}`,
+              ).catch(() => null),
+            ),
+        );
+        for (const page of batch) {
+          if (page?.feed?.entry?.length) {
+            allEntries.push(...page.feed.entry);
+          }
+        }
+      }
     }
-    return this.coalesce('pages', async () => {
-      // Summary feeds omit externally hosted covers.
-      const data = await this.fetchJson<BloggerFeedResponse>(
-        `${SITE}feeds/pages/default?alt=json&max-results=150`,
-      );
-      const novels = this.mapFeedEntries(data.feed?.entry ?? []);
-      this.pagesCache = {
-        value: novels,
-        expiresAt: Date.now() + FEED_CACHE_TTL_MS,
-      };
-      return novels;
+
+    const catalog: CatalogEntry[] = [];
+    for (const entry of allEntries) {
+      const name = (entry.title?.$t ?? '').trim();
+      const altLink = entry.link?.find(l => l.rel === 'alternate')?.href;
+      if (!name || !altLink) continue;
+      const path = toRelativePath(altLink);
+      const updatedMs =
+        Date.parse(entry.updated?.$t ?? entry.published?.$t ?? '') || 0;
+      catalog.push({
+        name,
+        path,
+        ...(entry.media$thumbnail?.url
+          ? { rawCover: entry.media$thumbnail.url }
+          : {}),
+        updatedMs,
+      });
+    }
+    return catalog;
+  }
+
+  private async getCatalog(): Promise<CatalogEntry[]> {
+    const ttl = this.getCacheTtlMs();
+    const now = Date.now();
+    if (ttl > 0) {
+      if (this.catalogCache && this.catalogCache.expiresAt > now) {
+        return this.catalogCache.value;
+      }
+      const stored = this.readStorage(CATALOG_CACHE_KEY);
+      if (Array.isArray(stored) && stored.length > 0) {
+        const entries = stored as CatalogEntry[];
+        this.catalogCache = { value: entries, expiresAt: now + ttl };
+        return entries;
+      }
+    }
+
+    return this.coalesce('catalog', async () => {
+      const entries = await this.fetchAllPagesSummary();
+      if (ttl > 0) {
+        const expiresAt = Date.now() + ttl;
+        this.catalogCache = { value: entries, expiresAt };
+        this.writeStorage(CATALOG_CACHE_KEY, entries, expiresAt);
+      }
+      return entries;
     });
   }
 
-  private async getChapterReleaseMap(
-    firstChapterPath: string,
-  ): Promise<Map<string, string>> {
-    const lookup = await this.fetchJson<BloggerFeedResponse>(
-      `${SITE}feeds/posts/summary?alt=json&path=/${encodeURIComponent(firstChapterPath).replace(/%2F/g, '/')}`,
-    ).catch(() => null);
-
-    const label = lookup?.feed?.entry?.[0]?.category?.[0]?.term;
-    const map = new Map<string, string>();
-    if (!label) return map;
-    const entries = await this.getPostsByLabel(label).catch(() => []);
-    for (const entry of entries) {
-      const alt = entry.link?.find(l => l.rel === 'alternate')?.href;
-      const pub = entry.published?.$t || entry.updated?.$t;
-      if (alt && isChapterPostUrl(alt) && pub)
-        map.set(toRelativePath(alt), pub);
+  private async getSiteLabels(): Promise<string[]> {
+    const ttl = this.getCacheTtlMs();
+    const now = Date.now();
+    if (ttl > 0) {
+      if (this.labelsCache && this.labelsCache.expiresAt > now) {
+        return this.labelsCache.value;
+      }
+      const stored = this.readStorage(LABELS_CACHE_KEY);
+      if (Array.isArray(stored) && stored.length > 0) {
+        const labels = stored as string[];
+        this.labelsCache = { value: labels, expiresAt: now + ttl };
+        return labels;
+      }
     }
-    return map;
+
+    return this.coalesce('labels', async () => {
+      const data = await this.fetchJson<BloggerFeedResponse>(
+        `${SITE}feeds/posts/summary?alt=json&max-results=1`,
+      ).catch(() => null);
+      const labels =
+        data?.feed?.category?.flatMap(c => (c.term ? [c.term] : [])) ?? [];
+      if (ttl > 0 && labels.length > 0) {
+        const expiresAt = Date.now() + ttl;
+        this.labelsCache = { value: labels, expiresAt };
+        this.writeStorage(LABELS_CACHE_KEY, labels, expiresAt);
+      }
+      return labels;
+    });
+  }
+
+  private async getPostEntries(suffix: string): Promise<BloggerEntry[]> {
+    const ttl = this.getCacheTtlMs();
+    if (ttl > 0) {
+      const cached = this.postsCache.get(suffix);
+      if (cached && cached.expiresAt > Date.now()) return cached.value;
+    }
+
+    return this.coalesce(`posts:${suffix}`, async () => {
+      const first = await this.fetchJson<BloggerFeedResponse>(
+        `${SITE}feeds/posts/summary${suffix}&max-results=150&start-index=1`,
+      ).catch(() => null);
+      if (!first) return [];
+
+      const posts: BloggerEntry[] = [...(first.feed?.entry ?? [])];
+      if (!posts.length) {
+        if (ttl > 0) {
+          this.postsCache.set(suffix, {
+            value: posts,
+            expiresAt: Date.now() + ttl,
+          });
+        }
+        return posts;
+      }
+
+      const total = Number(first.feed?.openSearch$totalResults?.$t);
+      const hasMore = Number.isFinite(total)
+        ? posts.length < total
+        : posts.length === 150;
+
+      if (hasMore) {
+        if (posts.length === 150) {
+          const maxTotal = Number.isFinite(total) ? total : 25 * 150;
+          const starts: number[] = [];
+          for (
+            let idx = 151;
+            idx <= maxTotal && starts.length < 24;
+            idx += 150
+          ) {
+            starts.push(idx);
+          }
+          for (let i = 0; i < starts.length; i += 4) {
+            const batch = await Promise.all(
+              starts
+                .slice(i, i + 4)
+                .map(startIdx =>
+                  this.fetchJson<BloggerFeedResponse>(
+                    `${SITE}feeds/posts/summary${suffix}&max-results=150&start-index=${startIdx}`,
+                  ).catch(() => null),
+                ),
+            );
+            for (const page of batch) {
+              if (!page) return posts; // Don't cache partial/failed fetch.
+              const entries = page.feed?.entry ?? [];
+              posts.push(...entries);
+              if (entries.length < 150) break;
+            }
+          }
+        } else {
+          // Sequential fallback when Blogger returns a short first page.
+          let startIndex = 1 + posts.length;
+          for (let page = 1; page < 25; page++) {
+            const data = await this.fetchJson<BloggerFeedResponse>(
+              `${SITE}feeds/posts/summary${suffix}&max-results=150&start-index=${startIndex}`,
+            ).catch(() => null);
+            if (!data) return posts;
+            const entries = data.feed?.entry ?? [];
+            if (!entries.length) break;
+            posts.push(...entries);
+            startIndex += entries.length;
+            const pageTotal = Number(data.feed?.openSearch$totalResults?.$t);
+            if (
+              Number.isFinite(pageTotal)
+                ? startIndex > pageTotal
+                : entries.length < 150
+            ) {
+              break;
+            }
+          }
+        }
+      }
+
+      if (ttl > 0) {
+        this.postsCache.set(suffix, {
+          value: posts,
+          expiresAt: Date.now() + ttl,
+        });
+      }
+      return posts;
+    });
   }
 
   private getPostsByLabel(label: string): Promise<BloggerEntry[]> {
     return this.getPostEntries(`/-/${encodeURIComponent(label)}?alt=json`);
   }
 
-  private async getPostEntries(suffix: string): Promise<BloggerEntry[]> {
-    const cached = this.postsCache.get(suffix);
-    if (cached && cached.expiresAt > Date.now()) return cached.value;
-
-    return this.coalesce(`posts:${suffix}`, async () => {
-      const posts: BloggerEntry[] = [];
-      let startIndex = 1;
-      for (let page = 0; page < 25; page++) {
-        const data = await this.fetchJson<BloggerFeedResponse>(
-          `${SITE}feeds/posts/summary${suffix}&max-results=150&start-index=${startIndex}`,
-        ).catch(() => null);
-        if (!data) return posts; // Don't cache a failed or interrupted fetch.
-        const { feed } = data;
-        const entries = feed?.entry ?? [];
-        if (!entries.length) break;
-        posts.push(...entries);
-        startIndex += entries.length;
-        const total = Number(feed?.openSearch$totalResults?.$t);
-        // Blogger can return a short page even when more posts are available.
-        if (
-          Number.isFinite(total) ? startIndex > total : entries.length < 150
-        ) {
-          break;
-        }
-      }
-      this.postsCache.set(suffix, {
-        value: posts,
-        expiresAt: Date.now() + FEED_CACHE_TTL_MS,
-      });
-      return posts;
-    });
-  }
-
   private async getSeriesPosts(
     title: string,
-    label?: string,
+    explicitLabel: string | undefined,
+    firstChapterPath: string | undefined,
+    discovery: ChapterDiscovery,
+    staticCount: number,
   ): Promise<BloggerEntry[]> {
     const key = seriesKey(title);
-    const shortKey = seriesKey(title.split(/:\s/)[0]);
+    const shortKey = seriesKey(title.split(/:\s|~/)[0]);
     if (!key) return [];
+
     const matchesTitle = (entry: BloggerEntry) => {
       const name = entry.title?.$t ?? '';
       const match = seriesKey(name.replace(chapterSuffix, ''));
@@ -273,61 +766,187 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
       );
     };
 
-    if (!label) {
-      const data = await this.fetchJson<BloggerFeedResponse>(
-        `${SITE}feeds/posts/summary?alt=json&max-results=1`,
+    let label = explicitLabel;
+    let inferredFromChapter = false;
+
+    if (!label && firstChapterPath) {
+      const lookup = await this.fetchJson<BloggerFeedResponse>(
+        `${SITE}feeds/posts/summary?alt=json&path=/${encodeURIComponent(firstChapterPath).replace(/%2F/g, '/')}`,
       ).catch(() => null);
-      const labels =
-        data?.feed?.category?.flatMap(c => (c.term ? [c.term] : [])) ?? [];
-      const exact = labels.filter(term => seriesKey(term) === key);
+      label = pickSeriesLabel(
+        lookup?.feed?.entry?.[0]?.category,
+        key,
+        shortKey,
+      );
+      if (label) inferredFromChapter = true;
+    }
+
+    if (!label) {
+      const labels = await this.getSiteLabels();
+      const nonGeneric = labels.filter(
+        t => !GENERIC_LABELS.has(t.toLowerCase()),
+      );
+      const exact = nonGeneric.filter(t => seriesKey(t) === key);
       const matches = exact.length
         ? exact
-        : labels.filter(term => seriesKey(term) === shortKey);
+        : nonGeneric.filter(t => seriesKey(t) === shortKey);
       if (matches.length === 1) label = matches[0];
     }
 
     if (label) {
-      const entries = (
-        await this.getPostsByLabel(label).catch(() => [])
-      ).filter(matchesTitle);
-      if (entries.length) return entries;
+      const raw = (await this.getPostsByLabel(label).catch(() => [])).filter(
+        e => {
+          const href = e.link?.find(l => l.rel === 'alternate')?.href;
+          return !!href && isChapterPostUrl(href);
+        },
+      );
+      if (raw.length) {
+        if (explicitLabel || inferredFromChapter) {
+          const titleMatched = raw.filter(matchesTitle);
+          return titleMatched.length > 0 ? titleMatched : raw;
+        }
+        const titleMatched = raw.filter(matchesTitle);
+        if (titleMatched.length > 0) return titleMatched;
+      }
     }
 
-    const query = title.trim().split(/\s+/).slice(0, 5).join(' ');
-    if (query.length < 4) return [];
-    const entries = await this.getPostEntries(
-      `?alt=json&q=${encodeURIComponent(query)}`,
-    ).catch(() => []);
-    return entries.filter(matchesTitle);
+    if (discovery === 'feed' || staticCount < 2) {
+      const query = title.trim().split(/\s+/).slice(0, 5).join(' ');
+      if (query.length < 4) return [];
+      const entries = await this.getPostEntries(
+        `?alt=json&q=${encodeURIComponent(query)}`,
+      ).catch(() => []);
+      return entries.filter(matchesTitle);
+    }
+
+    return [];
   }
 
-  private mapFeedEntries(entries: BloggerEntry[]): Plugin.NovelItem[] {
-    const novels: Plugin.NovelItem[] = [];
-    for (const entry of entries) {
-      const title = (entry.title?.$t ?? '').trim();
-      const altLink = entry.link?.find(l => l.rel === 'alternate')?.href;
-      if (!title || !altLink) continue;
+  private async resolveMissingCovers(slice: CatalogEntry[]): Promise<void> {
+    const missing = slice
+      .filter(
+        item =>
+          !item.rawCover &&
+          !this.coverChecked.has(item.path) &&
+          item.path.startsWith('p/'),
+      )
+      .slice(0, 6);
+    if (!missing.length) return;
 
-      const path = toRelativePath(altLink);
-      const pageUrl = SITE + path;
-      const cover =
-        (entry.content?.$t
-          ? extractFirstCover(parseHTML(entry.content.$t), pageUrl, 800)
-          : undefined) ?? coverUrl(entry.media$thumbnail?.url, pageUrl, 800);
+    let updated = false;
+    await Promise.all(
+      missing.map(item =>
+        this.coalesce(`cover:${item.path}`, async () => {
+          try {
+            const data = await this.fetchJson<BloggerFeedResponse>(
+              `${SITE}feeds/pages/default?alt=json&path=/${encodeURIComponent(item.path).replace(/%2F/g, '/')}`,
+            ).catch(() => null);
+            const html = data?.feed?.entry?.[0]?.content?.$t;
+            if (html) {
+              const found = extractFirstImgSrcFromHtml(
+                html,
+                SITE + item.path,
+                0,
+                false,
+              );
+              if (found) {
+                item.rawCover = found;
+                updated = true;
+              }
+            }
+          } finally {
+            this.coverChecked.add(item.path);
+          }
+        }),
+      ),
+    );
 
-      novels.push({
-        name: title,
-        path,
+    const ttl = this.getCacheTtlMs();
+    if (updated && ttl > 0 && this.catalogCache) {
+      const expiresAt = Date.now() + ttl;
+      this.catalogCache.expiresAt = expiresAt;
+      this.writeStorage(CATALOG_CACHE_KEY, this.catalogCache.value, expiresAt);
+    }
+  }
+
+  private toNovelItems(entries: CatalogEntry[]): Plugin.NovelItem[] {
+    const { sizes, webp } = this.getImageConfig();
+    return entries.map(entry => {
+      const cover = optimizeImageUrl(
+        entry.rawCover,
+        SITE + entry.path,
+        sizes.list,
+        webp,
+      );
+      return {
+        name: entry.name,
+        path: entry.path,
         ...(cover ? { cover } : {}),
-      });
-    }
-    return novels;
+      };
+    });
   }
 
-  async popularNovels(pageNo: number): Promise<Plugin.NovelItem[]> {
-    const catalog = await this.getCatalog();
+  async popularNovels(
+    pageNo: number,
+    options?: Plugin.PopularNovelsOptions<Filters>,
+  ): Promise<Plugin.NovelItem[]> {
+    const typeFilter =
+      (options?.filters?.type?.value as string | undefined) ?? 'all';
     const start = (pageNo - 1) * PAGE_SIZE;
-    return catalog.slice(start, start + PAGE_SIZE);
+
+    if (options?.showLatestNovels) {
+      const postStart = (pageNo - 1) * 60 + 1;
+      const [recentFeed, catalog] = await Promise.all([
+        this.fetchJson<BloggerFeedResponse>(
+          `${SITE}feeds/posts/summary?alt=json&max-results=60&start-index=${postStart}`,
+        ).catch(() => null),
+        this.getCatalog(),
+      ]);
+
+      const filtered = catalog.filter(e =>
+        matchesTypeFilter(e.name, typeFilter),
+      );
+      const byKey = new Map<string, CatalogEntry>();
+      for (const item of filtered) {
+        const k1 = seriesKey(item.name);
+        if (k1 && !byKey.has(k1)) byKey.set(k1, item);
+        const k2 = seriesKey(item.name.split(/:\s|~/)[0]);
+        if (k2 && !byKey.has(k2)) byKey.set(k2, item);
+      }
+
+      const matched: CatalogEntry[] = [];
+      const seenPaths = new Set<string>();
+      for (const post of recentFeed?.feed?.entry ?? []) {
+        let hit: CatalogEntry | undefined;
+        for (const cat of post.category ?? []) {
+          const term = cat.term?.trim();
+          if (!term || GENERIC_LABELS.has(term.toLowerCase())) continue;
+          hit = byKey.get(seriesKey(term));
+          if (hit) break;
+        }
+        if (!hit && post.title?.$t) {
+          hit = byKey.get(seriesKey(post.title.$t.replace(chapterSuffix, '')));
+        }
+        if (hit && !seenPaths.has(hit.path)) {
+          seenPaths.add(hit.path);
+          matched.push(hit);
+          if (matched.length >= PAGE_SIZE) break;
+        }
+      }
+
+      if (matched.length > 0) {
+        await this.resolveMissingCovers(matched);
+        return this.toNovelItems(matched);
+      }
+      if (pageNo > 1) return [];
+    }
+
+    const catalog = (await this.getCatalog()).filter(e =>
+      matchesTypeFilter(e.name, typeFilter),
+    );
+    const slice = catalog.slice(start, start + PAGE_SIZE);
+    await this.resolveMissingCovers(slice);
+    return this.toNovelItems(slice);
   }
 
   async searchNovels(
@@ -342,12 +961,15 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
       novel.name.toLowerCase().includes(query),
     );
     const start = (pageNo - 1) * PAGE_SIZE;
-    return matched.slice(start, start + PAGE_SIZE);
+    const slice = matched.slice(start, start + PAGE_SIZE);
+    await this.resolveMissingCovers(slice);
+    return this.toNovelItems(slice);
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const cleanPath = novelPath.replace(/^\/+/, '');
-    const useFeed = this.getSetting('useFeedApi', true);
+    const useFeed = this.useFeedMode();
+    const { sizes, webp } = this.getImageConfig();
 
     let title = '';
     let bodyHtml = '';
@@ -391,7 +1013,8 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
     const $ = parseHTML(`<div id="__body">${bodyHtml}</div>`);
     const body = $('#__body');
     const cover =
-      extractFirstCover($, pageUrl, 1600) ?? coverUrl(thumbnail, pageUrl, 1600);
+      extractFirstCover($, pageUrl, sizes.detail, webp) ??
+      optimizeImageUrl(thumbnail, pageUrl, sizes.detail, webp);
 
     let summary = body
       .find('blockquote')
@@ -411,7 +1034,10 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
         ) {
           return false;
         }
-        const txt = p.text().replace(/\u00a0/g, ' ').trim();
+        const txt = p
+          .text()
+          .replace(/\u00a0/g, ' ')
+          .trim();
         if (txt && !/^synopsis$/i.test(txt)) {
           paragraphs.push(txt);
         }
@@ -439,46 +1065,86 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
       });
     });
 
-    const exactDates = this.getSetting('fetchReleaseDates', true);
-    const label = body
+    const discovery = this.getChapterDiscovery();
+    const exactDates = this.getBoolSetting('fetchReleaseDates', true);
+    const explicitLabel = body
       .find('[data-series-label]')
       .first()
       .attr('data-series-label')
       ?.trim();
-    // ponytail: Keep multi-link TOCs unless the page explicitly declares a series label.
     const authoredCount = chapters.length;
-    const posts =
-      cleanPath.startsWith('p/') && (chapters.length < 2 || label)
-        ? await this.getSeriesPosts(title, label)
+    const releaseMap = new Map<string, string>();
+
+    if (discovery === 'static') {
+      if (exactDates && authoredCount > 0) {
+        const lookup = await this.fetchJson<BloggerFeedResponse>(
+          `${SITE}feeds/posts/summary?alt=json&path=/${encodeURIComponent(chapters[0].path).replace(/%2F/g, '/')}`,
+        ).catch(() => null);
+        const label = pickSeriesLabel(
+          lookup?.feed?.entry?.[0]?.category,
+          seriesKey(title),
+          seriesKey(title.split(/:\s|~/)[0]),
+        );
+        if (label) {
+          const entries = await this.getPostsByLabel(label).catch(() => []);
+          for (const entry of entries) {
+            const href = entry.link?.find(l => l.rel === 'alternate')?.href;
+            const time = entry.published?.$t || entry.updated?.$t;
+            if (href && isChapterPostUrl(href) && time) {
+              releaseMap.set(toRelativePath(href), time);
+            }
+          }
+        }
+      }
+    } else {
+      const posts = cleanPath.startsWith('p/')
+        ? await this.getSeriesPosts(
+            title,
+            explicitLabel,
+            chapters[0]?.path,
+            discovery,
+            authoredCount,
+          )
         : [];
-    const releaseMap =
-      posts.length === 0 && exactDates && chapters.length > 0
-        ? await this.getChapterReleaseMap(chapters[0].path)
-        : new Map<string, string>();
 
-    for (const entry of [...posts].reverse()) {
-      const href = entry.link?.find(l => l.rel === 'alternate')?.href;
-      if (!href) continue;
-      const path = toRelativePath(href);
-      const time = entry.published?.$t || entry.updated?.$t;
-      if (time && Number.isFinite(Date.parse(time))) releaseMap.set(path, time);
-      if (seenPaths.has(path)) continue;
-      seenPaths.add(path);
-      chapters.push({
-        name: parseHTML(entry.title?.$t ?? '', null, false)
-          .text()
-          .trim(),
-        path,
-      });
-    }
+      const feedChapters: Plugin.ChapterItem[] = [];
+      const feedSeen = new Set<string>();
+      for (const entry of [...posts].reverse()) {
+        const href = entry.link?.find(l => l.rel === 'alternate')?.href;
+        if (!href || !isChapterPostUrl(href)) continue;
+        const chPath = toRelativePath(href);
+        const time = entry.published?.$t || entry.updated?.$t;
+        if (time && Number.isFinite(Date.parse(time))) {
+          releaseMap.set(chPath, time);
+        }
+        const chName =
+          parseHTML(entry.title?.$t ?? '', null, false)
+            .text()
+            .trim() || `Chapter ${feedChapters.length + 1}`;
 
-    if (chapters.length > authoredCount && authoredCount < 2) {
-      const orderTime = (path: string) =>
-        Date.parse(releaseMap.get(path) ?? '') ||
-        Date.parse(dateFallbackFromPath(path) ?? '') ||
+        if (!feedSeen.has(chPath)) {
+          feedSeen.add(chPath);
+          feedChapters.push({ name: chName, path: chPath });
+        }
+        if (!seenPaths.has(chPath)) {
+          seenPaths.add(chPath);
+          chapters.push({ name: chName, path: chPath });
+        }
+      }
+
+      const orderTime = (p: string) =>
+        Date.parse(releaseMap.get(p) ?? '') ||
+        Date.parse(dateFallbackFromPath(p) ?? '') ||
         0;
-      chapters.sort((a, b) => orderTime(a.path) - orderTime(b.path));
+
+      if (discovery === 'feed' && feedChapters.length > 0) {
+        feedChapters.sort((a, b) => orderTime(a.path) - orderTime(b.path));
+        chapters.splice(0, chapters.length, ...feedChapters);
+      } else if (chapters.length > authoredCount && authoredCount < 2) {
+        chapters.sort((a, b) => orderTime(a.path) - orderTime(b.path));
+      }
     }
+
     for (const [index, chapter] of chapters.entries()) {
       chapter.chapterNumber = index + 1;
       chapter.releaseTime =
@@ -498,7 +1164,15 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
 
   async parseChapter(chapterPath: string): Promise<Plugin.ChapterContent> {
     const cleanPath = chapterPath.replace(/^\/+/, '');
-    const useFeed = this.getSetting('useFeedApi', true);
+    const pageUrl = SITE + cleanPath;
+    const useFeed = this.useFeedMode();
+    const { sizes, webp } = this.getImageConfig();
+    const cleanOpts: CleanChapterOptions = {
+      imageSize: sizes.chapter,
+      webp,
+      loadImages: this.getBoolSetting('loadChapterImages', true),
+      cleanStyles: this.getBoolSetting('cleanChapterStyles', true),
+    };
 
     if (useFeed) {
       const feedData = await this.fetchJson<BloggerFeedResponse>(
@@ -509,12 +1183,12 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
         return {
           state: 'ready',
           type: 'novel',
-          html: cleanChapterHtml(rawHtml),
+          html: cleanChapterHtml(rawHtml, pageUrl, cleanOpts),
         };
       }
     }
 
-    const res = await fetchApi(`${SITE}${cleanPath}`);
+    const res = await fetchApi(pageUrl);
     if (!res.ok) {
       throw new Error(`Failed to load chapter: HTTP ${res.status}`);
     }
@@ -529,7 +1203,7 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
     return {
       state: 'ready',
       type: 'novel',
-      html: cleanChapterHtml(content.html() ?? ''),
+      html: cleanChapterHtml(content.html() ?? '', pageUrl, cleanOpts),
     };
   }
 }

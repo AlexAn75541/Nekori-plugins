@@ -15,58 +15,52 @@ const { outputFiles } = await build({
 const require = createRequire(import.meta.url);
 const site = 'https://wntranslationsforfun.blogspot.com/';
 const postPath = id => `2026/01/${id}.html`;
-const post = (title, id, day, origin = site) => ({
+const post = (title, id, day, origin = site, category) => ({
   title: { $t: title },
   link: [{ rel: 'alternate', href: origin + postPath(id) }],
   published: { $t: `2026-01-0${day}T00:00:00Z` },
+  ...(category ? { category } : {}),
 });
 const feed = (entry, total = entry.length, category) => ({
   feed: { entry, 'openSearch$totalResults': { $t: String(total) }, category },
 });
 
-async function parse({
-  title,
-  html,
-  useFeedApi = true,
-  fetchReleaseDates = true,
-  responses,
-  thumbnail,
-  list = false,
-}) {
+async function loadPlugin({ settings = {}, responses = {}, defaultPage } = {}) {
   const module = { exports: {} };
   const requests = [];
+  const store = new Map(Object.entries(settings));
+
   const fetchApi = async value => {
     const url = new URL(value);
     assert.equal(url.origin + '/', site);
     const path = url.pathname.slice(1);
     const start = url.searchParams.get('start-index');
+    const qPath = url.searchParams.get('path');
     const key = url.searchParams.has('q')
       ? 'search'
-      : start
-        ? `${decodeURIComponent(path)}:${start}`
-        : path;
+      : qPath
+        ? `${path}?path=${qPath}`
+        : start && path.startsWith('feeds/posts/summary')
+          ? `${decodeURIComponent(path)}:${start}`
+          : path;
     requests.push(key);
-    if (path === 'feeds/pages/default') {
-      return Response.json(
-        feed([
-          {
-            title: { $t: title },
-            content: { $t: html },
-            link: [{ rel: 'alternate', href: `${site}p/series.html` }],
-            media$thumbnail: { url: thumbnail },
-          },
-        ]),
-      );
+
+    if (responses[key]) {
+      return typeof responses[key] === 'string'
+        ? new Response(responses[key])
+        : Response.json(responses[key]);
     }
-    if (path === 'p/series.html') {
+    if (path === 'feeds/pages/default' && defaultPage) {
+      return Response.json(feed([defaultPage]));
+    }
+    if (path === 'p/series.html' && defaultPage) {
       return new Response(
-        `<h1 class="post-title">${title}</h1><div id="reader-content">${html}</div>`,
+        `<h1 class="post-title">${defaultPage.title.$t}</h1><div id="reader-content">${defaultPage.content.$t}</div>`,
       );
     }
-    return responses[key]
-      ? Response.json(responses[key])
-      : new Response(null, { status: 404 });
+    return new Response(null, { status: 404 });
   };
+
   Function(
     'require',
     'module',
@@ -77,16 +71,64 @@ async function parse({
       if (name === '@libs/fetch') return { fetchApi };
       if (name === '@libs/storage')
         return {
-          storage: { get: key => ({ useFeedApi, fetchReleaseDates })[key] },
+          storage: {
+            get: k => store.get(k),
+            set: (k, v) => store.set(k, v),
+          },
         };
       if (name === '@libs/novelStatus')
         return { NovelStatus: { Ongoing: 'Ongoing' } };
+      if (name === '@libs/filterInputs')
+        return { FilterTypes: { Picker: 'Picker' } };
       return require(name);
     },
     module,
     module.exports,
   );
-  const plugin = module.exports.default;
+  return { plugin: module.exports.default, requests, store };
+}
+
+async function parse({
+  title,
+  html,
+  useFeedApi = true,
+  fetchReleaseDates = true,
+  chapterDiscovery = 'dynamic',
+  imageQuality = 'high',
+  webpImages = false,
+  responses = {},
+  thumbnail,
+  list = false,
+}) {
+  const defaultPage = {
+    title: { $t: title },
+    content: { $t: html },
+    link: [{ rel: 'alternate', href: `${site}p/series.html` }],
+    ...(thumbnail ? { media$thumbnail: { url: thumbnail } } : {}),
+  };
+  const pageSummaryKey = 'feeds/pages/summary';
+  const mergedResponses = {
+    [pageSummaryKey]: feed([
+      {
+        title: { $t: title },
+        link: [{ rel: 'alternate', href: `${site}p/series.html` }],
+        ...(thumbnail ? { media$thumbnail: { url: thumbnail } } : {}),
+      },
+    ]),
+    ...responses,
+  };
+  const { plugin, requests } = await loadPlugin({
+    settings: {
+      useFeedApi,
+      fetchReleaseDates,
+      chapterDiscovery,
+      imageQuality,
+      webpImages,
+    },
+    responses: mergedResponses,
+    defaultPage,
+  });
+
   if (list) {
     const [popular, search] = await Promise.all([
       plugin.popularNovels(1),
@@ -115,7 +157,7 @@ const { chapters, requests } = await parse({
   },
 });
 assert.deepEqual(requests, [
-  'feeds/pages/default',
+  'feeds/pages/default?path=/p/series.html',
   categories,
   `${assassin}:1`,
   `${assassin}:2`,
@@ -128,6 +170,7 @@ assert.deepEqual(
   ],
 );
 
+// Sparse TOC + legacy useFeedApi: false + fetchReleaseDates: false
 const link = (name, id) => `<a href="${site}${postPath(id)}">${name}</a>`;
 const sparse = await parse({
   title: 'Example Tale: A Subtitle (WN)',
@@ -150,6 +193,7 @@ assert.deepEqual(
   ],
 );
 
+// Search query fallback when no label matches
 const search = await parse({
   title: 'The Long Example Title',
   html: '',
@@ -166,18 +210,48 @@ assert.deepEqual(
   [postPath('search')],
 );
 
+// Static-only mode skips live feed requests
 const staticToc = await parse({
   title: 'Complete TOC',
   html: link('First', 'first') + link('Second', 'second'),
+  chapterDiscovery: 'static',
   fetchReleaseDates: false,
   responses: {},
 });
-assert.deepEqual(staticToc.requests, ['feeds/pages/default']);
+assert.deepEqual(staticToc.requests, [
+  'feeds/pages/default?path=/p/series.html',
+]);
 assert.deepEqual(
   staticToc.chapters.map(ch => ch.name),
   ['First', 'Second'],
 );
 
+// Dynamic mode merges newly posted chapters onto a multi-link static TOC
+const mergedDynamic = await parse({
+  title: 'Ongoing Tale',
+  html: link('Chapter 1', 'one') + link('Chapter 2', 'two'),
+  chapterDiscovery: 'dynamic',
+  fetchReleaseDates: true,
+  responses: {
+    [`${categories}?path=/2026/01/one.html`]: feed([
+      {
+        ...post('Ongoing Tale Chapter 1', 'one', 1),
+        category: [{ term: 'WN' }, { term: 'Ongoing Tale' }],
+      },
+    ]),
+    [`${categories}/-/Ongoing Tale:1`]: feed([
+      post('Ongoing Tale Chapter 3', 'three', 3),
+      post('Ongoing Tale Chapter 2', 'two', 2),
+      post('Ongoing Tale Chapter 1', 'one', 1),
+    ]),
+  },
+});
+assert.deepEqual(
+  mergedDynamic.chapters.map(ch => ch.path),
+  ['one', 'two', 'three'].map(postPath),
+);
+
+// Explicit data-series-label
 const explicit = await parse({
   title: 'Example Tale',
   html: `<div data-series-label="Alias"></div>${link('Second', 'second')}${link('First', 'first')}`,
@@ -189,7 +263,7 @@ const explicit = await parse({
   },
 });
 assert.deepEqual(explicit.requests, [
-  'feeds/pages/default',
+  'feeds/pages/default?path=/p/series.html',
   `${categories}/-/Alias:1`,
   `${categories}/-/Alias:2`,
 ]);
@@ -197,13 +271,15 @@ assert.deepEqual(
   explicit.chapters.map(ch => ch.path),
   ['second', 'first', 'third'].map(postPath),
 );
+
+// Cover optimization, lazy missing-cover resolution, and WebP / quality presets
 const cdn = 'https://blogger.googleusercontent.com';
 for (const [thumbnail, html, cover] of [
-  [`${cdn}/img/a/id=s72-c`, '<p>Synopsis</p>', `${cdn}/img/a/id=s1600`],
+  [`${cdn}/img/a/id=s72-c`, '<p>Synopsis</p>', `${cdn}/img/a/id=s1200`],
   [
     `${cdn}/img/b/id/s72-w434-h640-c/cover.jpg`,
     `<a href="${cdn}/img/b/id/s1200/cover.jpg"><img src="${cdn}/img/b/id/w434-h640/cover.jpg"></a>`,
-    `${cdn}/img/b/id/s1600/cover.jpg`,
+    `${cdn}/img/b/id/s1200/cover.jpg`,
   ],
   [
     undefined,
@@ -225,18 +301,119 @@ for (const [thumbnail, html, cover] of [
     title: 'Cover Fixture',
     html: html + link('First', 'first') + link('Second', 'second'),
     thumbnail,
+    chapterDiscovery: 'static',
     fetchReleaseDates: false,
+    imageQuality: 'high',
+    webpImages: false,
     responses: {},
   };
   assert.equal((await parse(fixture)).cover, cover);
   if (!thumbnail || html.includes('<img')) {
     assert.equal((await parse({ ...fixture, useFeedApi: false })).cover, cover);
   }
-  const { popular, search, requests } = await parse({ ...fixture, list: true });
+  const {
+    popular,
+    search: searched,
+    requests: listReqs,
+  } = await parse({
+    ...fixture,
+    list: true,
+  });
   assert.equal(popular[0]?.name, fixture.title);
-  assert.equal(popular[0]?.cover, cover?.replace(/([/=])s1600\b/, '$1s800'));
-  assert.deepEqual(search, popular);
-  assert.deepEqual(requests, ['feeds/pages/default']);
+  const expectedListCover = thumbnail
+    ? thumbnail.replace(/=s72-c$/, '=s640').replace(/\/s72[^/]*\//, '/s640/')
+    : cover?.replace(/([/=])s1200\b/, '$1s640');
+  assert.equal(popular[0]?.cover, expectedListCover);
+  assert.deepEqual(searched, popular);
+  assert.equal(listReqs[0], 'feeds/pages/summary');
 }
 
-console.log('WN Translations chapter-list and cover regressions passed.');
+// Quality presets + WebP (-rw) + showLatestNovels + parseChapter style/image controls
+{
+  const { plugin } = await loadPlugin({
+    settings: {
+      imageQuality: 'fast',
+      webpImages: true,
+      cleanChapterStyles: true,
+      loadChapterImages: true,
+    },
+    responses: {
+      'feeds/pages/summary': feed([
+        {
+          title: { $t: '[LN] Alpha' },
+          link: [{ rel: 'alternate', href: `${site}p/alpha.html` }],
+          media$thumbnail: { url: `${cdn}/img/b/alpha/s72-c/a.png` },
+        },
+        {
+          title: { $t: '[WN] Beta' },
+          link: [{ rel: 'alternate', href: `${site}p/beta.html` }],
+          media$thumbnail: { url: `${cdn}/img/b/beta/s72-c/b.png` },
+        },
+      ]),
+      [`${categories}:1`]: feed([
+        post('[WN] Beta Chapter 5', 'b5', 5, site, [{ term: 'Beta' }]),
+        post('[LN] Alpha Chapter 2', 'a2', 2, site, [{ term: 'Alpha' }]),
+      ]),
+      'feeds/posts/default?path=/2026/01/ch.html': feed([
+        {
+          title: { $t: 'Ch 1' },
+          content: {
+            $t: '<p dir="ltr" id="docs-internal-guid-123" style="font-size:14pt;text-align:center"><span style="font-family:Arial;font-style:italic">Hello</span></p><div class="separator"><a href="https://blogger.googleusercontent.com/img/b/x/s1600/pic.png"><img src="https://blogger.googleusercontent.com/img/b/x/s1600/pic.png" border="0"></a></div><p>&nbsp;</p>',
+          },
+        },
+      ]),
+    },
+  });
+
+  const latest = await plugin.popularNovels(1, {
+    showLatestNovels: true,
+    filters: { type: { value: 'all' } },
+  });
+  assert.deepEqual(
+    latest.map(n => n.name),
+    ['[WN] Beta', '[LN] Alpha'],
+  );
+  assert.equal(latest[0].cover, `${cdn}/img/b/beta/s320-rw/b.png`);
+
+  const lnOnly = await plugin.popularNovels(1, {
+    showLatestNovels: false,
+    filters: { type: { value: 'ln' } },
+  });
+  assert.deepEqual(
+    lnOnly.map(n => n.name),
+    ['[LN] Alpha'],
+  );
+
+  const ch = await plugin.parseChapter('2026/01/ch.html');
+  assert.equal(ch.state, 'ready');
+  assert.ok(ch.html.includes('<em>Hello</em>'));
+  assert.ok(!ch.html.includes('docs-internal-guid'));
+  assert.ok(!ch.html.includes('font-family'));
+  assert.ok(ch.html.includes('style="text-align:center"'));
+  assert.ok(ch.html.includes('s640-rw/pic.png'));
+  assert.ok(ch.html.includes('loading="lazy"'));
+  assert.ok(!ch.html.includes('<a '));
+}
+
+{
+  const { plugin } = await loadPlugin({
+    settings: { loadChapterImages: false },
+    responses: {
+      'feeds/posts/default?path=/2026/01/ch.html': feed([
+        {
+          title: { $t: 'Ch 1' },
+          content: {
+            $t: '<p>Text</p><div class="separator"><img src="https://blogger.googleusercontent.com/img/b/x/s1600/pic.png"></div>',
+          },
+        },
+      ]),
+    },
+  });
+  const ch = await plugin.parseChapter('2026/01/ch.html');
+  assert.ok(!ch.html.includes('<img'));
+  assert.ok(ch.html.includes('<p>Text</p>'));
+}
+
+console.log(
+  'WN Translations chapter-list, optimization, and settings regressions passed.',
+);
