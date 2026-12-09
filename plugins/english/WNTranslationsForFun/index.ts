@@ -31,10 +31,8 @@ const GENERIC_LABELS = new Set([
   'projects',
 ]);
 
-const LOW_RES_LIST_SIZE = 360;
-const LOW_RES_DETAIL_SIZE = 480;
-const LOW_RES_CHAPTER_SIZE = 480;
-const PREVIEW_CHAPTER_SIZE = 360;
+const DATA_SAVER_LIST_SIZE = 360;
+const DATA_SAVER_IMAGE_SIZE = 480;
 
 type ChapterDiscovery = 'dynamic' | 'feed' | 'static';
 
@@ -276,44 +274,23 @@ function cleanChapterHtml(
       }
     });
   } else {
-    root.find('img').each((_, el) => {
+    root.find('img').each((idx, el) => {
       const img = $(el);
       const raw =
         img.attr('data-src') || img.attr('data-original') || img.attr('src');
-      if (opts.lowResOnly) {
-        const opt = optimizeImageUrl(
-          raw,
-          pageUrl,
-          LOW_RES_CHAPTER_SIZE,
-          opts.webp,
-        );
-        if (!opt) {
-          img.remove();
-          return;
-        }
-        img.attr('src', opt);
-        img.removeAttr('data-hd-src');
-      } else {
-        const low = optimizeImageUrl(
-          raw,
-          pageUrl,
-          PREVIEW_CHAPTER_SIZE,
-          opts.webp,
-        );
-        const hd = optimizeImageUrl(raw, pageUrl, 0, opts.webp);
-        if (!hd && !low) {
-          img.remove();
-          return;
-        }
-        img.attr('src', (low ?? hd)!);
-        if (hd && low && hd !== low) {
-          img.attr('data-hd-src', hd);
-        } else {
-          img.removeAttr('data-hd-src');
-        }
+      const opt = optimizeImageUrl(
+        raw,
+        pageUrl,
+        opts.lowResOnly ? DATA_SAVER_IMAGE_SIZE : 0,
+        opts.webp,
+      );
+      if (!opt) {
+        img.remove();
+        return;
       }
-      img.attr('loading', 'lazy');
+      img.attr('src', opt);
       img.attr('decoding', 'async');
+      if (idx > 0) img.attr('loading', 'lazy');
       img.removeAttr('data-src');
       img.removeAttr('data-original');
       img.removeAttr('srcset');
@@ -394,9 +371,8 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
   id = 'wntranslationsforfun';
   name = 'WN Translations For Fun';
   icon = 'icon.png';
-  customJS = 'reader.js';
   site = SITE;
-  version = '1.2.0';
+  version = '1.2.1';
   webStorageUtilized = true;
 
   pluginSettings: Plugin.PluginSettings = {
@@ -421,7 +397,7 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
     },
     lowResOnly: {
       value: false,
-      label: 'Stay on low-res images only (data saver)',
+      label: 'Data saver: use low-res images',
       type: 'Switch',
     },
     webpImages: {
@@ -885,12 +861,13 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
   }
 
   private toNovelItems(entries: CatalogEntry[]): Plugin.NovelItem[] {
-    const { webp } = this.getImageConfig();
+    const { lowResOnly, webp } = this.getImageConfig();
+    const listSize = lowResOnly ? DATA_SAVER_LIST_SIZE : 0;
     return entries.map(entry => {
       const cover = optimizeImageUrl(
         entry.rawCover,
         SITE + entry.path,
-        LOW_RES_LIST_SIZE,
+        listSize,
         webp,
       );
       return {
@@ -985,7 +962,7 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
     const cleanPath = novelPath.replace(/^\/+/, '');
     const useFeed = this.useFeedMode();
     const { lowResOnly, webp } = this.getImageConfig();
-    const detailSize = lowResOnly ? LOW_RES_DETAIL_SIZE : 0;
+    const detailSize = lowResOnly ? DATA_SAVER_IMAGE_SIZE : 0;
 
     let title = '';
     let bodyHtml = '';

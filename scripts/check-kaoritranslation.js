@@ -136,7 +136,7 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
     all.map(n => n.name),
     ['[ENG] English Tale', 'Indo Tale'],
   );
-  assert.equal(all[0].cover, `${cdn}/img/b/eng/s360-rw/eng.png`);
+  assert.equal(all[0].cover, `${cdn}/img/b/eng/s0-rw/eng.png`);
 
   const eng = await plugin.popularNovels(1, {
     showLatestNovels: false,
@@ -224,7 +224,7 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
   assert.ok(requests.includes('feeds/posts/summary/-/Indo Tale:151'));
 }
 
-// 3. parseChapter style cleanup, progressive HD, lowResOnly, & image toggle
+// 3. parseChapter style cleanup, direct full-res, lowResOnly, & image toggle
 {
   const { plugin } = await loadPlugin({
     settings: {
@@ -238,7 +238,7 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
         {
           title: { $t: 'Ch 1' },
           content: {
-            $t: '<p dir="ltr" style="line-height:1.5"><span style="font-family:Georgia;font-weight:700">Bold</span></p><div class="separator"><a href="https://blogger.googleusercontent.com/img/b/k/s1600/illus.png"><img src="https://blogger.googleusercontent.com/img/b/k/s1600/illus.png"></a></div><div class="share-buttons">Share</div>',
+            $t: '<p dir="ltr" style="line-height:1.5"><span style="font-family:Georgia;font-weight:700">Bold</span></p><div class="separator"><a href="https://blogger.googleusercontent.com/img/b/k/s1600/illus.png"><img src="https://blogger.googleusercontent.com/img/b/k/s1600/illus.png"></a></div><img src="https://blogger.googleusercontent.com/img/b/k/s1600/illus2.png"><div class="share-buttons">Share</div>',
           },
         },
       ]),
@@ -251,14 +251,10 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
   assert.ok(!res.html.includes('font-family'));
   assert.ok(
     res.html.includes(
-      'src="https://blogger.googleusercontent.com/img/b/k/s360-rw/illus.png"',
+      'src="https://blogger.googleusercontent.com/img/b/k/s0-rw/illus.png"',
     ),
   );
-  assert.ok(
-    res.html.includes(
-      'data-hd-src="https://blogger.googleusercontent.com/img/b/k/s0-rw/illus.png"',
-    ),
-  );
+  assert.ok(!res.html.includes('data-hd-src'));
   assert.ok(res.html.includes('loading="lazy"'));
   assert.ok(!res.html.includes('<a '));
 }
@@ -267,6 +263,13 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
   const { plugin } = await loadPlugin({
     settings: { lowResOnly: true, webpImages: true },
     responses: {
+      'feeds/pages/summary': feed([
+        {
+          title: { $t: 'Indo Tale' },
+          link: [{ rel: 'alternate', href: `${site}p/indo-tale.html` }],
+          media$thumbnail: { url: `${cdn}/img/b/indo/s72-c/indo.png` },
+        },
+      ]),
       'feeds/posts/default?path=/2026/01/ch-1.html': feed([
         {
           title: { $t: 'Ch 1' },
@@ -277,6 +280,8 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
       ]),
     },
   });
+  const list = await plugin.popularNovels(1);
+  assert.equal(list[0]?.cover, `${cdn}/img/b/indo/s360-rw/indo.png`);
   const res = await plugin.parseChapter('2026/01/ch-1.html');
   assert.ok(res.html.includes('s480-rw/illus.png'));
   assert.ok(!res.html.includes('data-hd-src'));

@@ -321,14 +321,14 @@ for (const [thumbnail, html, cover] of [
   });
   assert.equal(popular[0]?.name, fixture.title);
   const expectedListCover = thumbnail
-    ? thumbnail.replace(/=s72-c$/, '=s360').replace(/\/s72[^/]*\//, '/s360/')
-    : cover?.replace(/([/=])s0\b/, '$1s360');
+    ? thumbnail.replace(/=s72-c$/, '=s0').replace(/\/s72[^/]*\//, '/s0/')
+    : cover;
   assert.equal(popular[0]?.cover, expectedListCover);
   assert.deepEqual(searched, popular);
   assert.equal(listReqs[0], 'feeds/pages/summary');
 }
 
-// Default progressive low-res -> full-res WebP + showLatestNovels + parseChapter style/image controls
+// Default direct full-res WebP + showLatestNovels + parseChapter style/image controls
 {
   const { plugin } = await loadPlugin({
     settings: {
@@ -373,7 +373,7 @@ for (const [thumbnail, html, cover] of [
     latest.map(n => n.name),
     ['[WN] Beta', '[LN] Alpha'],
   );
-  assert.equal(latest[0].cover, `${cdn}/img/b/beta/s360-rw/b.png`);
+  assert.equal(latest[0].cover, `${cdn}/img/b/beta/s0-rw/b.png`);
 
   const lnOnly = await plugin.popularNovels(1, {
     showLatestNovels: false,
@@ -392,21 +392,16 @@ for (const [thumbnail, html, cover] of [
   assert.ok(ch.html.includes('style="text-align:center"'));
   assert.ok(
     ch.html.includes(
-      'src="https://blogger.googleusercontent.com/img/b/x/s360-rw/pic.png"',
+      'src="https://blogger.googleusercontent.com/img/b/x/s0-rw/pic.png"',
     ),
   );
-  assert.ok(
-    ch.html.includes(
-      'data-hd-src="https://blogger.googleusercontent.com/img/b/x/s0-rw/pic.png"',
-    ),
-  );
+  assert.ok(!ch.html.includes('data-hd-src'));
   assert.ok(ch.html.includes('src="https://example.com/ext.jpg"'));
-  assert.ok(!ch.html.includes('ext.jpg" data-hd-src'));
   assert.ok(ch.html.includes('loading="lazy"'));
   assert.ok(!ch.html.includes('<a '));
 }
 
-// Data saver (lowResOnly: true) stays at s480-rw with no data-hd-src
+// Data saver (lowResOnly: true) stays at s360-rw list / s480-rw detail & chapter
 {
   const { plugin } = await loadPlugin({
     settings: {
@@ -416,6 +411,13 @@ for (const [thumbnail, html, cover] of [
       fetchReleaseDates: false,
     },
     responses: {
+      'feeds/pages/summary': feed([
+        {
+          title: { $t: 'Series' },
+          link: [{ rel: 'alternate', href: `${site}p/series.html` }],
+          media$thumbnail: { url: `${cdn}/img/b/x/s72-c/cover.png` },
+        },
+      ]),
       'feeds/pages/default?path=/p/series.html': feed([
         {
           title: { $t: 'Series' },
@@ -434,6 +436,8 @@ for (const [thumbnail, html, cover] of [
       ]),
     },
   });
+  const list = await plugin.popularNovels(1);
+  assert.equal(list[0]?.cover, `${cdn}/img/b/x/s360-rw/cover.png`);
   const novel = await plugin.parseNovel('p/series.html');
   assert.equal(novel.cover, `${cdn}/img/b/x/s480-rw/cover.png`);
   const ch = await plugin.parseChapter('2026/01/ch.html');
