@@ -11,8 +11,8 @@ const SITE = 'https://kaoritranslation.blogspot.com/';
 const PAGE_SIZE = 25;
 const CATALOG_CACHE_KEY = '__cache_catalog_v3';
 const LABELS_CACHE_KEY = '__cache_labels_v2';
-const SWR_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-const MISSING_COVER_BUDGET_MS = 600;
+const STALE_FALLBACK_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const MISSING_COVER_TIMEOUT_MS = 2500;
 
 const EXCLUDED_PAGE_SLUGS = new Set([
   'p/pasang-iklan.html',
@@ -202,6 +202,10 @@ function optimizeImageUrl(
       .replace(
         /^(\/img\/a\/[^/=]+)(?:=[sw]\d+(?:-[a-z0-9]+)*)?$/i,
         `$1=${token}`,
+      )
+      .replace(
+        /=(?:s\d+(?:-w\d+-h\d+)?|w\d+-h\d+)(?:-[a-z0-9]+)*$/i,
+        `=${token}`,
       );
     return `${proto}${host}${nextPath}${rest}`;
   }
@@ -329,7 +333,7 @@ function cleanChapterHtml(
       }
     });
   } else {
-    root.find('img').each((idx, el) => {
+    root.find('img').each((_, el) => {
       const img = $(el);
       const raw =
         img.attr('data-src') || img.attr('data-original') || img.attr('src');
@@ -340,7 +344,7 @@ function cleanChapterHtml(
       }
       img.attr('src', opt);
       img.attr('decoding', 'async');
-      if (idx > 0) img.attr('loading', 'lazy');
+      img.attr('loading', 'eager');
       img.removeAttr('data-src');
       img.removeAttr('data-original');
       img.removeAttr('srcset');
@@ -422,7 +426,7 @@ class KaoriTranslationPlugin extends NekoriBasePlugin {
   name = 'Kaori Translation';
   icon = 'icon.png';
   site = SITE;
-  version = '1.3.1';
+  version = '1.3.2';
   webStorageUtilized = true;
   imageRequestInit: Plugin.ImageRequestInit = {
     headers: {
@@ -648,7 +652,7 @@ class KaoriTranslationPlugin extends NekoriBasePlugin {
     this.writeStorage(
       CATALOG_CACHE_KEY,
       this.catalogCache,
-      Date.now() + SWR_MAX_AGE_MS,
+      Date.now() + STALE_FALLBACK_MAX_AGE_MS,
     );
   }
 
@@ -675,8 +679,9 @@ class KaoriTranslationPlugin extends NekoriBasePlugin {
 
   private async getCatalog(): Promise<CatalogEntry[]> {
     const ttl = this.getCacheTtlMs();
+    let cached: StoredCatalog | undefined;
     if (ttl > 0) {
-      let cached = this.catalogCache;
+      cached = this.catalogCache;
       if (!cached) {
         const stored = this.readStorage(CATALOG_CACHE_KEY) as
           | Partial<StoredCatalog>
@@ -691,18 +696,20 @@ class KaoriTranslationPlugin extends NekoriBasePlugin {
             entries: stored.entries,
             fetchedAt: stored.fetchedAt,
           };
+          this.catalogCache = cached;
         }
       }
-      if (cached) {
-        this.catalogCache = cached;
-        if (Date.now() - cached.fetchedAt > ttl) {
-          void this.refreshCatalog(ttl).catch(() => undefined);
-        }
+      if (cached && Date.now() - cached.fetchedAt <= ttl) {
         return cached.entries;
       }
     }
 
-    return this.refreshCatalog(ttl);
+    try {
+      return await this.refreshCatalog(ttl);
+    } catch (error) {
+      if (cached) return cached.entries;
+      throw error;
+    }
   }
 
   private async getSiteLabels(): Promise<string[]> {
@@ -922,6 +929,7 @@ class KaoriTranslationPlugin extends NekoriBasePlugin {
       .slice(0, 6);
     if (!missing.length) return;
 
+    let changed = false;
     const work = Promise.all(
       missing.map(item =>
         this.coalesce(`cover:${item.path}`, async () => {
@@ -930,6 +938,7 @@ class KaoriTranslationPlugin extends NekoriBasePlugin {
           ).catch(() => null);
           if (!data) return;
           item.coverChecked = true;
+          changed = true;
           const html = data.feed?.entry?.[0]?.content?.$t;
           if (html) {
             const found = extractFirstImgSrcFromHtml(
@@ -939,7 +948,6 @@ class KaoriTranslationPlugin extends NekoriBasePlugin {
             );
             if (found) item.rawCover = found;
           }
-          this.persistCatalog(this.getCacheTtlMs());
         }),
       ),
     );
@@ -950,9 +958,12 @@ class KaoriTranslationPlugin extends NekoriBasePlugin {
         if (timer !== undefined) clearTimeout(timer);
       }),
       new Promise<void>(resolve => {
-        timer = setTimeout(resolve, MISSING_COVER_BUDGET_MS);
+        timer = setTimeout(resolve, MISSING_COVER_TIMEOUT_MS);
       }),
     ]);
+    if (changed) {
+      this.persistCatalog(this.getCacheTtlMs());
+    }
     void work.catch(() => undefined);
   }
 
@@ -1102,6 +1113,17 @@ class KaoriTranslationPlugin extends NekoriBasePlugin {
     const cover =
       extractFirstCover($, pageUrl, format) ??
       optimizeImageUrl(thumbnail, pageUrl, format);
+    const cachedEntry = this.catalogCache?.entries.find(
+      e => e.path === cleanPath,
+    );
+    if (
+      cachedEntry &&
+      (!cachedEntry.coverChecked || (!cachedEntry.rawCover && cover))
+    ) {
+      if (cover && !cachedEntry.rawCover) cachedEntry.rawCover = cover;
+      cachedEntry.coverChecked = true;
+      this.persistCatalog(this.getCacheTtlMs());
+    }
 
     let author: string | undefined;
     let artist: string | undefined;

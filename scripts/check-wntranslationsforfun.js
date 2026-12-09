@@ -34,6 +34,7 @@ async function loadPlugin({
   const module = { exports: {} };
   const requests = [];
   const store = new Map(Object.entries(settings));
+  let setCalls = 0;
 
   const fetchApi = async value => {
     const url = new URL(value);
@@ -81,7 +82,10 @@ async function loadPlugin({
         return {
           storage: {
             get: k => store.get(k),
-            set: (k, v) => store.set(k, v),
+            set: (k, v) => {
+              setCalls += 1;
+              store.set(k, v);
+            },
           },
         };
       if (name === '@libs/novelStatus')
@@ -94,7 +98,12 @@ async function loadPlugin({
     module.exports,
     urlImpl,
   );
-  return { plugin: module.exports.default, requests, store };
+  return {
+    plugin: module.exports.default,
+    requests,
+    store,
+    getSetCalls: () => setCalls,
+  };
 }
 
 async function parse({
@@ -408,7 +417,8 @@ for (const [thumbnail, html, cover] of [
   );
   assert.ok(!ch.html.includes('data-hd-src'));
   assert.ok(ch.html.includes('src="https://example.com/ext.jpg"'));
-  assert.ok(ch.html.includes('loading="lazy"'));
+  assert.ok(ch.html.includes('loading="eager"'));
+  assert.ok(!ch.html.includes('loading="lazy"'));
   assert.ok(!ch.html.includes('<a '));
 }
 
@@ -432,7 +442,7 @@ for (const [thumbnail, html, cover] of [
   assert.equal(list[0].cover, `${cdn}/img/b/l/s0-rw-e365/cover.png`);
 }
 
-// SWR stale cache returns 0ms, refreshes in background preserving rawCover & coverChecked, and respects cacheTtlMinutes='0'
+// Expired cache refreshes inline before returning (flushing to Nekori storage) and falls back to stale cache if refresh fails
 {
   const staleStore = {
     cacheTtlMinutes: '15',
@@ -449,7 +459,7 @@ for (const [thumbnail, html, cover] of [
       fetchedAt: Date.now() - 3_600_000,
     },
   };
-  const { plugin, requests } = await loadPlugin({
+  const { plugin, requests, store } = await loadPlugin({
     settings: staleStore,
     responses: {
       'feeds/pages/summary': feed([
@@ -457,18 +467,46 @@ for (const [thumbnail, html, cover] of [
           title: { $t: 'Cached Novel' },
           link: [{ rel: 'alternate', href: `${site}p/cached.html` }],
         },
+        {
+          title: { $t: 'Added Novel' },
+          link: [{ rel: 'alternate', href: `${site}p/added.html` }],
+          media$thumbnail: { url: `${cdn}/img/b/added/s72-c/a.png` },
+        },
       ]),
     },
   });
-  const swrList = await plugin.popularNovels(1);
-  assert.equal(swrList[0].name, 'Cached Novel');
-  assert.equal(swrList[0].cover, `${cdn}/img/b/cached/s0-rw-lo-l95-e365/c.png`);
-  await new Promise(r => setTimeout(r, 30));
+  const refreshed = await plugin.popularNovels(1);
+  assert.deepEqual(
+    refreshed.map(n => n.name),
+    ['Cached Novel', 'Added Novel'],
+  );
+  assert.equal(
+    refreshed[0].cover,
+    `${cdn}/img/b/cached/s0-rw-lo-l95-e365/c.png`,
+  );
+  assert.equal(
+    refreshed[1].cover,
+    `${cdn}/img/b/added/s0-rw-lo-l95-e365/a.png`,
+  );
   assert.deepEqual(requests, ['feeds/pages/summary']);
-  // Background refresh preserved rawCover & coverChecked
+  assert.equal(store.get('__cache_catalog_v3').entries.length, 2);
+
+  // Subsequent call within TTL hits memory cache with 0 network requests
   const second = await plugin.popularNovels(1);
-  assert.equal(second[0].cover, `${cdn}/img/b/cached/s0-rw-lo-l95-e365/c.png`);
+  assert.equal(second.length, 2);
   assert.equal(requests.length, 1);
+
+  // Offline / failed refresh falls back to stale stored entries
+  const { plugin: offlinePlugin } = await loadPlugin({
+    settings: staleStore,
+    responses: {},
+  });
+  const fallback = await offlinePlugin.popularNovels(1);
+  assert.equal(fallback[0].name, 'Cached Novel');
+  assert.equal(
+    fallback[0].cover,
+    `${cdn}/img/b/cached/s0-rw-lo-l95-e365/c.png`,
+  );
 
   // cacheTtlMinutes='0' bypasses cache completely
   const { plugin: noCachePlugin, requests: noCacheReqs } = await loadPlugin({
@@ -488,49 +526,61 @@ for (const [thumbnail, html, cover] of [
   assert.deepEqual(noCacheReqs, ['feeds/pages/summary']);
 }
 
-// Non-blocking 600ms missing-cover deadline + persistent negative coverChecked
+// Missing-cover lookup resolves before return, batches storage write once, and persists coverChecked
 {
   const sharedSettings = { cacheTtlMinutes: '15' };
-  let slowSettled = false;
-  const { plugin, store } = await loadPlugin({
+  const { plugin, store, getSetCalls } = await loadPlugin({
     settings: sharedSettings,
     responses: {
       'feeds/pages/summary': feed([
         {
-          title: { $t: 'No Cover Slow' },
-          link: [{ rel: 'alternate', href: `${site}p/slow-nocover.html` }],
+          title: { $t: 'Resolved Cover' },
+          link: [{ rel: 'alternate', href: `${site}p/resolved.html` }],
+        },
+        {
+          title: { $t: 'No Cover' },
+          link: [{ rel: 'alternate', href: `${site}p/nocover.html` }],
         },
       ]),
-      'feeds/pages/default?path=/p/slow-nocover.html': async () => {
-        await new Promise(r => setTimeout(r, 750));
-        slowSettled = true;
+      'feeds/pages/default?path=/p/resolved.html': async () => {
+        await new Promise(r => setTimeout(r, 50));
         return feed([
           {
-            title: { $t: 'No Cover Slow' },
+            title: { $t: 'Resolved Cover' },
+            content: {
+              $t: `<img src="${cdn}/img/b/res/s1600/r.png"><p>Synopsis</p>`,
+            },
+          },
+        ]);
+      },
+      'feeds/pages/default?path=/p/nocover.html': async () => {
+        await new Promise(r => setTimeout(r, 50));
+        return feed([
+          {
+            title: { $t: 'No Cover' },
             content: { $t: '<p>Text only</p>' },
           },
         ]);
       },
     },
   });
-  const t0 = Date.now();
   const list = await plugin.popularNovels(1);
-  const elapsed = Date.now() - t0;
-  assert.equal(list[0].name, 'No Cover Slow');
-  assert.ok(elapsed < 720, `Expected <720ms non-blocking, got ${elapsed}ms`);
-  assert.equal(slowSettled, false);
+  assert.equal(list[0].name, 'Resolved Cover');
+  assert.equal(list[0].cover, `${cdn}/img/b/res/s0-rw-lo-l95-e365/r.png`);
+  assert.equal(list[1].name, 'No Cover');
+  assert.equal(list[1].cover, undefined);
+  // 1 write from refreshCatalog + 1 batched write from resolveMissingCovers
+  assert.equal(getSetCalls(), 2);
 
-  await new Promise(r => setTimeout(r, 250));
-  assert.equal(slowSettled, true);
-
-  // Fresh instance reading persisted storage skips slow-nocover lookup
+  // Fresh instance reading persisted storage skips both lookups
   const persisted = Object.fromEntries(store.entries());
   const { plugin: warmPlugin, requests: warmReqs } = await loadPlugin({
     settings: persisted,
     responses: {},
   });
   const warmList = await warmPlugin.popularNovels(1);
-  assert.equal(warmList[0].name, 'No Cover Slow');
+  assert.equal(warmList[0].cover, `${cdn}/img/b/res/s0-rw-lo-l95-e365/r.png`);
+  assert.equal(warmList[1].cover, undefined);
   assert.deepEqual(warmReqs, []);
 }
 
@@ -586,6 +636,13 @@ for (const [thumbnail, html, cover] of [
           link: [{ rel: 'alternate', href: `${site}p/a.html` }],
           media$thumbnail: { url: `${cdn}/img/a/a=s72-c` },
         },
+        {
+          title: { $t: 'LH Proxy Img' },
+          link: [{ rel: 'alternate', href: `${site}p/lh.html` }],
+          media$thumbnail: {
+            url: 'https://lh3.googleusercontent.com/blogger_img_proxy/abc=s72-c',
+          },
+        },
       ]),
       'feeds/pages/default?path=/p/b.html': feed([
         {
@@ -600,6 +657,10 @@ for (const [thumbnail, html, cover] of [
   const list = await plugin.popularNovels(1);
   assert.equal(list[0].cover, `${cdn}/img/b/b/s0-rw-lo-l95-e365/cover.png`);
   assert.equal(list[1].cover, `${cdn}/img/a/a=s0-rw-lo-l95-e365`);
+  assert.equal(
+    list[2].cover,
+    'https://lh3.googleusercontent.com/blogger_img_proxy/abc=s0-rw-lo-l95-e365',
+  );
   const novel = await plugin.parseNovel('p/b.html');
   assert.equal(novel.cover, `${site}covers/actual.jpg`);
 }

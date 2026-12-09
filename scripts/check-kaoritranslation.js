@@ -257,7 +257,8 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
     ),
   );
   assert.ok(!res.html.includes('data-hd-src'));
-  assert.ok(res.html.includes('loading="lazy"'));
+  assert.ok(res.html.includes('loading="eager"'));
+  assert.ok(!res.html.includes('loading="lazy"'));
   assert.ok(!res.html.includes('<a '));
 }
 
@@ -311,6 +312,13 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
           link: [{ rel: 'alternate', href: `${site}p/a.html` }],
           media$thumbnail: { url: `${cdn}/img/a/a=s72-c` },
         },
+        {
+          title: { $t: 'LH Proxy Img' },
+          link: [{ rel: 'alternate', href: `${site}p/lh.html` }],
+          media$thumbnail: {
+            url: 'https://lh3.googleusercontent.com/blogger_img_proxy/abc=s72-c',
+          },
+        },
       ]),
       'feeds/pages/default?path=/p/b.html': feed([
         {
@@ -325,6 +333,10 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
   const list = await plugin.popularNovels(1);
   assert.equal(list[0].cover, `${cdn}/img/b/b/s0-rw-lo-l95-e365/cover.png`);
   assert.equal(list[1].cover, `${cdn}/img/a/a=s0-rw-lo-l95-e365`);
+  assert.equal(
+    list[2].cover,
+    'https://lh3.googleusercontent.com/blogger_img_proxy/abc=s0-rw-lo-l95-e365',
+  );
   const novel = await plugin.parseNovel('p/b.html');
   assert.equal(novel.cover, `${site}covers/actual.jpg`);
 }
