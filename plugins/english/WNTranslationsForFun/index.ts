@@ -31,9 +31,6 @@ const GENERIC_LABELS = new Set([
   'projects',
 ]);
 
-const DATA_SAVER_LIST_SIZE = 360;
-const DATA_SAVER_IMAGE_SIZE = 480;
-
 type ChapterDiscovery = 'dynamic' | 'feed' | 'static';
 
 type BloggerEntry = {
@@ -68,7 +65,6 @@ type CatalogEntry = {
 };
 
 type CleanChapterOptions = {
-  lowResOnly: boolean;
   webp: boolean;
   loadImages: boolean;
   cleanStyles: boolean;
@@ -113,7 +109,6 @@ function isBloggerCdnHost(hostname: string): boolean {
 function optimizeImageUrl(
   value: string | undefined,
   pageUrl: string,
-  size: number,
   webp: boolean,
 ): string | undefined {
   if (!value?.trim()) return undefined;
@@ -129,14 +124,7 @@ function optimizeImageUrl(
     }
 
     if (isBloggerCdnHost(url.hostname)) {
-      const token =
-        size === 0
-          ? webp
-            ? 's0-rw'
-            : 's0'
-          : webp
-            ? `s${size}-rw`
-            : `s${size}`;
+      const token = webp ? 's0-rw' : 's0';
       // Blogger uses both path segments and =size suffixes for image variants.
       url.pathname = url.pathname
         .replace(
@@ -174,7 +162,6 @@ function extractAttr(tag: string, attr: string): string | undefined {
 function extractFirstImgSrcFromHtml(
   html: string,
   pageUrl: string,
-  size: number,
   webp: boolean,
 ): string | undefined {
   const imgRe = /<img\b[^>]*>/gi;
@@ -185,7 +172,7 @@ function extractFirstImgSrcFromHtml(
       extractAttr(tag, 'data-src') ??
       extractAttr(tag, 'data-original') ??
       extractAttr(tag, 'src');
-    const url = optimizeImageUrl(candidate, pageUrl, size, webp);
+    const url = optimizeImageUrl(candidate, pageUrl, webp);
     if (url) return url;
   }
   return undefined;
@@ -194,16 +181,15 @@ function extractFirstImgSrcFromHtml(
 function extractFirstCover(
   $: ReturnType<typeof parseHTML>,
   pageUrl: string,
-  size: number,
   webp: boolean,
 ): string | undefined {
   let cover: string | undefined;
   $('img').each((_, el) => {
     const img = $(el);
     cover =
-      optimizeImageUrl(img.attr('data-src'), pageUrl, size, webp) ??
-      optimizeImageUrl(img.attr('data-original'), pageUrl, size, webp) ??
-      optimizeImageUrl(img.attr('src'), pageUrl, size, webp);
+      optimizeImageUrl(img.attr('data-src'), pageUrl, webp) ??
+      optimizeImageUrl(img.attr('data-original'), pageUrl, webp) ??
+      optimizeImageUrl(img.attr('src'), pageUrl, webp);
     if (cover) return false;
   });
   return cover;
@@ -278,12 +264,7 @@ function cleanChapterHtml(
       const img = $(el);
       const raw =
         img.attr('data-src') || img.attr('data-original') || img.attr('src');
-      const opt = optimizeImageUrl(
-        raw,
-        pageUrl,
-        opts.lowResOnly ? DATA_SAVER_IMAGE_SIZE : 0,
-        opts.webp,
-      );
+      const opt = optimizeImageUrl(raw, pageUrl, opts.webp);
       if (!opt) {
         img.remove();
         return;
@@ -372,7 +353,7 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
   name = 'WN Translations For Fun';
   icon = 'icon.png';
   site = SITE;
-  version = '1.2.1';
+  version = '1.2.2';
   webStorageUtilized = true;
 
   pluginSettings: Plugin.PluginSettings = {
@@ -394,11 +375,6 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
         { label: 'Live Feed only (Fastest, always latest)', value: 'feed' },
         { label: 'Static TOC only (Minimal requests)', value: 'static' },
       ],
-    },
-    lowResOnly: {
-      value: false,
-      label: 'Data saver: use low-res images',
-      type: 'Switch',
     },
     webpImages: {
       value: true,
@@ -492,12 +468,6 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
   private getChapterDiscovery(): ChapterDiscovery {
     const val = this.getStringSetting('chapterDiscovery', 'dynamic');
     return val === 'feed' || val === 'static' ? val : 'dynamic';
-  }
-
-  private getImageConfig() {
-    const lowResOnly = this.getBoolSetting('lowResOnly', false);
-    const webp = this.getBoolSetting('webpImages', true);
-    return { lowResOnly, webp };
   }
 
   private getCacheTtlMs(): number {
@@ -837,7 +807,6 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
               const found = extractFirstImgSrcFromHtml(
                 html,
                 SITE + item.path,
-                0,
                 false,
               );
               if (found) {
@@ -861,15 +830,9 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
   }
 
   private toNovelItems(entries: CatalogEntry[]): Plugin.NovelItem[] {
-    const { lowResOnly, webp } = this.getImageConfig();
-    const listSize = lowResOnly ? DATA_SAVER_LIST_SIZE : 0;
+    const webp = this.getBoolSetting('webpImages', true);
     return entries.map(entry => {
-      const cover = optimizeImageUrl(
-        entry.rawCover,
-        SITE + entry.path,
-        listSize,
-        webp,
-      );
+      const cover = optimizeImageUrl(entry.rawCover, SITE + entry.path, webp);
       return {
         name: entry.name,
         path: entry.path,
@@ -961,8 +924,7 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const cleanPath = novelPath.replace(/^\/+/, '');
     const useFeed = this.useFeedMode();
-    const { lowResOnly, webp } = this.getImageConfig();
-    const detailSize = lowResOnly ? DATA_SAVER_IMAGE_SIZE : 0;
+    const webp = this.getBoolSetting('webpImages', true);
 
     let title = '';
     let bodyHtml = '';
@@ -1006,8 +968,8 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
     const $ = parseHTML(`<div id="__body">${bodyHtml}</div>`);
     const body = $('#__body');
     const cover =
-      extractFirstCover($, pageUrl, detailSize, webp) ??
-      optimizeImageUrl(thumbnail, pageUrl, detailSize, webp);
+      extractFirstCover($, pageUrl, webp) ??
+      optimizeImageUrl(thumbnail, pageUrl, webp);
 
     let summary = body
       .find('blockquote')
@@ -1159,10 +1121,8 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
     const cleanPath = chapterPath.replace(/^\/+/, '');
     const pageUrl = SITE + cleanPath;
     const useFeed = this.useFeedMode();
-    const { lowResOnly, webp } = this.getImageConfig();
     const cleanOpts: CleanChapterOptions = {
-      lowResOnly,
-      webp,
+      webp: this.getBoolSetting('webpImages', true),
       loadImages: this.getBoolSetting('loadChapterImages', true),
       cleanStyles: this.getBoolSetting('cleanChapterStyles', true),
     };

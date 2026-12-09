@@ -94,7 +94,6 @@ async function parse({
   useFeedApi = true,
   fetchReleaseDates = true,
   chapterDiscovery = 'dynamic',
-  lowResOnly = false,
   webpImages = false,
   responses = {},
   thumbnail,
@@ -122,7 +121,6 @@ async function parse({
       useFeedApi,
       fetchReleaseDates,
       chapterDiscovery,
-      lowResOnly,
       webpImages,
     },
     responses: mergedResponses,
@@ -303,7 +301,6 @@ for (const [thumbnail, html, cover] of [
     thumbnail,
     chapterDiscovery: 'static',
     fetchReleaseDates: false,
-    lowResOnly: false,
     webpImages: false,
     responses: {},
   };
@@ -332,7 +329,6 @@ for (const [thumbnail, html, cover] of [
 {
   const { plugin } = await loadPlugin({
     settings: {
-      lowResOnly: false,
       webpImages: true,
       cleanChapterStyles: true,
       loadChapterImages: true,
@@ -401,49 +397,7 @@ for (const [thumbnail, html, cover] of [
   assert.ok(!ch.html.includes('<a '));
 }
 
-// Data saver (lowResOnly: true) stays at s360-rw list / s480-rw detail & chapter
-{
-  const { plugin } = await loadPlugin({
-    settings: {
-      lowResOnly: true,
-      webpImages: true,
-      chapterDiscovery: 'static',
-      fetchReleaseDates: false,
-    },
-    responses: {
-      'feeds/pages/summary': feed([
-        {
-          title: { $t: 'Series' },
-          link: [{ rel: 'alternate', href: `${site}p/series.html` }],
-          media$thumbnail: { url: `${cdn}/img/b/x/s72-c/cover.png` },
-        },
-      ]),
-      'feeds/pages/default?path=/p/series.html': feed([
-        {
-          title: { $t: 'Series' },
-          content: {
-            $t: `<img src="${cdn}/img/b/x/s1600/cover.png">${link('Ch 1', 'c1')}`,
-          },
-        },
-      ]),
-      'feeds/posts/default?path=/2026/01/ch.html': feed([
-        {
-          title: { $t: 'Ch 1' },
-          content: {
-            $t: `<img src="${cdn}/img/b/x/s1600/pic.png">`,
-          },
-        },
-      ]),
-    },
-  });
-  const list = await plugin.popularNovels(1);
-  assert.equal(list[0]?.cover, `${cdn}/img/b/x/s360-rw/cover.png`);
-  const novel = await plugin.parseNovel('p/series.html');
-  assert.equal(novel.cover, `${cdn}/img/b/x/s480-rw/cover.png`);
-  const ch = await plugin.parseChapter('2026/01/ch.html');
-  assert.ok(ch.html.includes('s480-rw/pic.png'));
-  assert.ok(!ch.html.includes('data-hd-src'));
-}
+// loadChapterImages: false strips chapter images
 
 {
   const { plugin } = await loadPlugin({
