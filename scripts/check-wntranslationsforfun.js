@@ -94,7 +94,7 @@ async function parse({
   useFeedApi = true,
   fetchReleaseDates = true,
   chapterDiscovery = 'dynamic',
-  imageQuality = 'high',
+  lowResOnly = false,
   webpImages = false,
   responses = {},
   thumbnail,
@@ -122,7 +122,7 @@ async function parse({
       useFeedApi,
       fetchReleaseDates,
       chapterDiscovery,
-      imageQuality,
+      lowResOnly,
       webpImages,
     },
     responses: mergedResponses,
@@ -272,14 +272,14 @@ assert.deepEqual(
   ['second', 'first', 'third'].map(postPath),
 );
 
-// Cover optimization, lazy missing-cover resolution, and WebP / quality presets
+// Cover optimization, lazy missing-cover resolution, and progressive low-res -> full-res
 const cdn = 'https://blogger.googleusercontent.com';
 for (const [thumbnail, html, cover] of [
-  [`${cdn}/img/a/id=s72-c`, '<p>Synopsis</p>', `${cdn}/img/a/id=s1200`],
+  [`${cdn}/img/a/id=s72-c`, '<p>Synopsis</p>', `${cdn}/img/a/id=s0`],
   [
     `${cdn}/img/b/id/s72-w434-h640-c/cover.jpg`,
     `<a href="${cdn}/img/b/id/s1200/cover.jpg"><img src="${cdn}/img/b/id/w434-h640/cover.jpg"></a>`,
-    `${cdn}/img/b/id/s1200/cover.jpg`,
+    `${cdn}/img/b/id/s0/cover.jpg`,
   ],
   [
     undefined,
@@ -303,7 +303,7 @@ for (const [thumbnail, html, cover] of [
     thumbnail,
     chapterDiscovery: 'static',
     fetchReleaseDates: false,
-    imageQuality: 'high',
+    lowResOnly: false,
     webpImages: false,
     responses: {},
   };
@@ -321,18 +321,18 @@ for (const [thumbnail, html, cover] of [
   });
   assert.equal(popular[0]?.name, fixture.title);
   const expectedListCover = thumbnail
-    ? thumbnail.replace(/=s72-c$/, '=s640').replace(/\/s72[^/]*\//, '/s640/')
-    : cover?.replace(/([/=])s1200\b/, '$1s640');
+    ? thumbnail.replace(/=s72-c$/, '=s360').replace(/\/s72[^/]*\//, '/s360/')
+    : cover?.replace(/([/=])s0\b/, '$1s360');
   assert.equal(popular[0]?.cover, expectedListCover);
   assert.deepEqual(searched, popular);
   assert.equal(listReqs[0], 'feeds/pages/summary');
 }
 
-// Quality presets + WebP (-rw) + showLatestNovels + parseChapter style/image controls
+// Default progressive low-res -> full-res WebP + showLatestNovels + parseChapter style/image controls
 {
   const { plugin } = await loadPlugin({
     settings: {
-      imageQuality: 'fast',
+      lowResOnly: false,
       webpImages: true,
       cleanChapterStyles: true,
       loadChapterImages: true,
@@ -358,7 +358,7 @@ for (const [thumbnail, html, cover] of [
         {
           title: { $t: 'Ch 1' },
           content: {
-            $t: '<p dir="ltr" id="docs-internal-guid-123" style="font-size:14pt;text-align:center"><span style="font-family:Arial;font-style:italic">Hello</span></p><div class="separator"><a href="https://blogger.googleusercontent.com/img/b/x/s1600/pic.png"><img src="https://blogger.googleusercontent.com/img/b/x/s1600/pic.png" border="0"></a></div><p>&nbsp;</p>',
+            $t: '<p dir="ltr" id="docs-internal-guid-123" style="font-size:14pt;text-align:center"><span style="font-family:Arial;font-style:italic">Hello</span></p><div class="separator"><a href="https://blogger.googleusercontent.com/img/b/x/s1600/pic.png"><img src="https://blogger.googleusercontent.com/img/b/x/s1600/pic.png" border="0"></a></div><img src="https://example.com/ext.jpg"><p>&nbsp;</p>',
           },
         },
       ]),
@@ -373,7 +373,7 @@ for (const [thumbnail, html, cover] of [
     latest.map(n => n.name),
     ['[WN] Beta', '[LN] Alpha'],
   );
-  assert.equal(latest[0].cover, `${cdn}/img/b/beta/s320-rw/b.png`);
+  assert.equal(latest[0].cover, `${cdn}/img/b/beta/s360-rw/b.png`);
 
   const lnOnly = await plugin.popularNovels(1, {
     showLatestNovels: false,
@@ -390,9 +390,55 @@ for (const [thumbnail, html, cover] of [
   assert.ok(!ch.html.includes('docs-internal-guid'));
   assert.ok(!ch.html.includes('font-family'));
   assert.ok(ch.html.includes('style="text-align:center"'));
-  assert.ok(ch.html.includes('s640-rw/pic.png'));
+  assert.ok(
+    ch.html.includes(
+      'src="https://blogger.googleusercontent.com/img/b/x/s360-rw/pic.png"',
+    ),
+  );
+  assert.ok(
+    ch.html.includes(
+      'data-hd-src="https://blogger.googleusercontent.com/img/b/x/s0-rw/pic.png"',
+    ),
+  );
+  assert.ok(ch.html.includes('src="https://example.com/ext.jpg"'));
+  assert.ok(!ch.html.includes('ext.jpg" data-hd-src'));
   assert.ok(ch.html.includes('loading="lazy"'));
   assert.ok(!ch.html.includes('<a '));
+}
+
+// Data saver (lowResOnly: true) stays at s480-rw with no data-hd-src
+{
+  const { plugin } = await loadPlugin({
+    settings: {
+      lowResOnly: true,
+      webpImages: true,
+      chapterDiscovery: 'static',
+      fetchReleaseDates: false,
+    },
+    responses: {
+      'feeds/pages/default?path=/p/series.html': feed([
+        {
+          title: { $t: 'Series' },
+          content: {
+            $t: `<img src="${cdn}/img/b/x/s1600/cover.png">${link('Ch 1', 'c1')}`,
+          },
+        },
+      ]),
+      'feeds/posts/default?path=/2026/01/ch.html': feed([
+        {
+          title: { $t: 'Ch 1' },
+          content: {
+            $t: `<img src="${cdn}/img/b/x/s1600/pic.png">`,
+          },
+        },
+      ]),
+    },
+  });
+  const novel = await plugin.parseNovel('p/series.html');
+  assert.equal(novel.cover, `${cdn}/img/b/x/s480-rw/cover.png`);
+  const ch = await plugin.parseChapter('2026/01/ch.html');
+  assert.ok(ch.html.includes('s480-rw/pic.png'));
+  assert.ok(!ch.html.includes('data-hd-src'));
 }
 
 {

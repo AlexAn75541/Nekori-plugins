@@ -136,7 +136,7 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
     all.map(n => n.name),
     ['[ENG] English Tale', 'Indo Tale'],
   );
-  assert.equal(all[0].cover, `${cdn}/img/b/eng/s480-rw/eng.png`);
+  assert.equal(all[0].cover, `${cdn}/img/b/eng/s360-rw/eng.png`);
 
   const eng = await plugin.popularNovels(1, {
     showLatestNovels: false,
@@ -176,7 +176,7 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
 
   const { plugin, requests } = await loadPlugin({
     settings: {
-      imageQuality: 'balanced',
+      lowResOnly: false,
       webpImages: true,
       chapterDiscovery: 'dynamic',
       fetchReleaseDates: true,
@@ -211,7 +211,7 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
   const novel = await plugin.parseNovel('p/indo-tale.html');
   assert.equal(
     novel.cover,
-    'https://1.bp.blogspot.com/-abc/def/s800-rw/cover.jpg',
+    'https://1.bp.blogspot.com/-abc/def/s0-rw/cover.jpg',
   );
   assert.equal(novel.author, 'Author Name');
   assert.equal(novel.artist, 'Artist Name');
@@ -224,11 +224,11 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
   assert.ok(requests.includes('feeds/posts/summary/-/Indo Tale:151'));
 }
 
-// 3. parseChapter style cleanup & image toggle
+// 3. parseChapter style cleanup, progressive HD, lowResOnly, & image toggle
 {
   const { plugin } = await loadPlugin({
     settings: {
-      imageQuality: 'balanced',
+      lowResOnly: false,
       webpImages: true,
       cleanChapterStyles: true,
       loadChapterImages: true,
@@ -249,9 +249,37 @@ const bpCover = 'https://1.bp.blogspot.com/-abc/def/s1600/cover.jpg';
   assert.ok(res.html.includes('<strong>Bold</strong>'));
   assert.ok(!res.html.includes('share-buttons'));
   assert.ok(!res.html.includes('font-family'));
-  assert.ok(res.html.includes('s1024-rw/illus.png'));
+  assert.ok(
+    res.html.includes(
+      'src="https://blogger.googleusercontent.com/img/b/k/s360-rw/illus.png"',
+    ),
+  );
+  assert.ok(
+    res.html.includes(
+      'data-hd-src="https://blogger.googleusercontent.com/img/b/k/s0-rw/illus.png"',
+    ),
+  );
   assert.ok(res.html.includes('loading="lazy"'));
   assert.ok(!res.html.includes('<a '));
+}
+
+{
+  const { plugin } = await loadPlugin({
+    settings: { lowResOnly: true, webpImages: true },
+    responses: {
+      'feeds/posts/default?path=/2026/01/ch-1.html': feed([
+        {
+          title: { $t: 'Ch 1' },
+          content: {
+            $t: '<img src="https://blogger.googleusercontent.com/img/b/k/s1600/illus.png">',
+          },
+        },
+      ]),
+    },
+  });
+  const res = await plugin.parseChapter('2026/01/ch-1.html');
+  assert.ok(res.html.includes('s480-rw/illus.png'));
+  assert.ok(!res.html.includes('data-hd-src'));
 }
 
 {

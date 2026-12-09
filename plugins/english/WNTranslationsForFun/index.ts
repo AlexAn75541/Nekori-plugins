@@ -31,14 +31,11 @@ const GENERIC_LABELS = new Set([
   'projects',
 ]);
 
-const IMAGE_SIZES = {
-  fast: { list: 320, detail: 480, chapter: 640 },
-  balanced: { list: 480, detail: 800, chapter: 1024 },
-  high: { list: 640, detail: 1200, chapter: 1600 },
-  original: { list: 0, detail: 0, chapter: 0 },
-} as const;
+const LOW_RES_LIST_SIZE = 360;
+const LOW_RES_DETAIL_SIZE = 480;
+const LOW_RES_CHAPTER_SIZE = 480;
+const PREVIEW_CHAPTER_SIZE = 360;
 
-type ImageQuality = keyof typeof IMAGE_SIZES;
 type ChapterDiscovery = 'dynamic' | 'feed' | 'static';
 
 type BloggerEntry = {
@@ -73,7 +70,7 @@ type CatalogEntry = {
 };
 
 type CleanChapterOptions = {
-  imageSize: number;
+  lowResOnly: boolean;
   webp: boolean;
   loadImages: boolean;
   cleanStyles: boolean;
@@ -134,23 +131,24 @@ function optimizeImageUrl(
     }
 
     if (isBloggerCdnHost(url.hostname)) {
-      if (size === 0) {
-        url.pathname = url.pathname
-          .replace(/\/s72(?:-w\d+-h\d+)?(?:-c)?(?=\/[^/]+$)/, '/s0')
-          .replace(/^(\/img\/a\/[^/=]+)=s72(?:-c)?$/, '$1=s0');
-      } else {
-        const token = webp ? `s${size}-rw` : `s${size}`;
-        // Blogger uses both path segments and =size suffixes for image variants.
-        url.pathname = url.pathname
-          .replace(
-            /\/(?:s\d+(?:-w\d+-h\d+)?|w\d+-h\d+)(?:-c)?(?:-rw)?(?=\/[^/]+$)/,
-            `/${token}`,
-          )
-          .replace(
-            /^(\/img\/a\/[^/=]+)(?:=[sw]\d+(?:-[wh]\d+)*(?:-c)?(?:-rw)?)?$/,
-            `$1=${token}`,
-          );
-      }
+      const token =
+        size === 0
+          ? webp
+            ? 's0-rw'
+            : 's0'
+          : webp
+            ? `s${size}-rw`
+            : `s${size}`;
+      // Blogger uses both path segments and =size suffixes for image variants.
+      url.pathname = url.pathname
+        .replace(
+          /\/(?:s\d+(?:-w\d+-h\d+)?|w\d+-h\d+)(?:-c)?(?:-rw)?(?=\/[^/]+$)/,
+          `/${token}`,
+        )
+        .replace(
+          /^(\/img\/a\/[^/=]+)(?:=[sw]\d+(?:-[wh]\d+)*(?:-c)?(?:-rw)?)?$/,
+          `$1=${token}`,
+        );
     }
     return url.href;
   } catch {
@@ -282,12 +280,38 @@ function cleanChapterHtml(
       const img = $(el);
       const raw =
         img.attr('data-src') || img.attr('data-original') || img.attr('src');
-      const opt = optimizeImageUrl(raw, pageUrl, opts.imageSize, opts.webp);
-      if (!opt) {
-        img.remove();
-        return;
+      if (opts.lowResOnly) {
+        const opt = optimizeImageUrl(
+          raw,
+          pageUrl,
+          LOW_RES_CHAPTER_SIZE,
+          opts.webp,
+        );
+        if (!opt) {
+          img.remove();
+          return;
+        }
+        img.attr('src', opt);
+        img.removeAttr('data-hd-src');
+      } else {
+        const low = optimizeImageUrl(
+          raw,
+          pageUrl,
+          PREVIEW_CHAPTER_SIZE,
+          opts.webp,
+        );
+        const hd = optimizeImageUrl(raw, pageUrl, 0, opts.webp);
+        if (!hd && !low) {
+          img.remove();
+          return;
+        }
+        img.attr('src', (low ?? hd)!);
+        if (hd && low && hd !== low) {
+          img.attr('data-hd-src', hd);
+        } else {
+          img.removeAttr('data-hd-src');
+        }
       }
-      img.attr('src', opt);
       img.attr('loading', 'lazy');
       img.attr('decoding', 'async');
       img.removeAttr('data-src');
@@ -370,8 +394,9 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
   id = 'wntranslationsforfun';
   name = 'WN Translations For Fun';
   icon = 'icon.png';
+  customJS = 'reader.js';
   site = SITE;
-  version = '1.1.0';
+  version = '1.2.0';
   webStorageUtilized = true;
 
   pluginSettings: Plugin.PluginSettings = {
@@ -394,20 +419,14 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
         { label: 'Static TOC only (Minimal requests)', value: 'static' },
       ],
     },
-    imageQuality: {
-      value: 'balanced',
-      label: 'Image & cover quality',
-      type: 'Select',
-      options: [
-        { label: 'Fast / Data Saver (480px)', value: 'fast' },
-        { label: 'Balanced (800px, Recommended)', value: 'balanced' },
-        { label: 'High (1200px)', value: 'high' },
-        { label: 'Original (Uncompressed)', value: 'original' },
-      ],
+    lowResOnly: {
+      value: false,
+      label: 'Stay on low-res images only (data saver)',
+      type: 'Switch',
     },
     webpImages: {
       value: true,
-      label: 'Use WebP images on Blogger CDN (faster loading)',
+      label: 'Use WebP on Blogger CDN (faster full-resolution loading)',
       type: 'Switch',
     },
     loadChapterImages: {
@@ -500,13 +519,9 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
   }
 
   private getImageConfig() {
-    const quality = this.getStringSetting('imageQuality', 'balanced');
-    const sizes =
-      IMAGE_SIZES[
-        quality in IMAGE_SIZES ? (quality as ImageQuality) : 'balanced'
-      ];
+    const lowResOnly = this.getBoolSetting('lowResOnly', false);
     const webp = this.getBoolSetting('webpImages', true);
-    return { sizes, webp };
+    return { lowResOnly, webp };
   }
 
   private getCacheTtlMs(): number {
@@ -870,12 +885,12 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
   }
 
   private toNovelItems(entries: CatalogEntry[]): Plugin.NovelItem[] {
-    const { sizes, webp } = this.getImageConfig();
+    const { webp } = this.getImageConfig();
     return entries.map(entry => {
       const cover = optimizeImageUrl(
         entry.rawCover,
         SITE + entry.path,
-        sizes.list,
+        LOW_RES_LIST_SIZE,
         webp,
       );
       return {
@@ -969,7 +984,8 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const cleanPath = novelPath.replace(/^\/+/, '');
     const useFeed = this.useFeedMode();
-    const { sizes, webp } = this.getImageConfig();
+    const { lowResOnly, webp } = this.getImageConfig();
+    const detailSize = lowResOnly ? LOW_RES_DETAIL_SIZE : 0;
 
     let title = '';
     let bodyHtml = '';
@@ -1013,8 +1029,8 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
     const $ = parseHTML(`<div id="__body">${bodyHtml}</div>`);
     const body = $('#__body');
     const cover =
-      extractFirstCover($, pageUrl, sizes.detail, webp) ??
-      optimizeImageUrl(thumbnail, pageUrl, sizes.detail, webp);
+      extractFirstCover($, pageUrl, detailSize, webp) ??
+      optimizeImageUrl(thumbnail, pageUrl, detailSize, webp);
 
     let summary = body
       .find('blockquote')
@@ -1166,9 +1182,9 @@ class WNTranslationsForFunPlugin extends NekoriBasePlugin {
     const cleanPath = chapterPath.replace(/^\/+/, '');
     const pageUrl = SITE + cleanPath;
     const useFeed = this.useFeedMode();
-    const { sizes, webp } = this.getImageConfig();
+    const { lowResOnly, webp } = this.getImageConfig();
     const cleanOpts: CleanChapterOptions = {
-      imageSize: sizes.chapter,
+      lowResOnly,
       webp,
       loadImages: this.getBoolSetting('loadChapterImages', true),
       cleanStyles: this.getBoolSetting('cleanChapterStyles', true),
